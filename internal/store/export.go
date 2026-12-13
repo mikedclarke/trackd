@@ -175,6 +175,9 @@ type dumpEvent struct {
 	Before    json.RawMessage `json:"before,omitempty"`
 	After     json.RawMessage `json:"after,omitempty"`
 	CreatedAt string          `json:"created_at"`
+	// IdempotencyKey comes last and is left out when empty, so an event
+	// without one is written exactly as it was before the field existed.
+	IdempotencyKey *string `json:"idempotency_key,omitempty"`
 }
 
 // ExportDump writes the complete database as JSONL, ending with the end record.
@@ -280,10 +283,10 @@ func (s *Store) ExportDump(w io.Writer) error {
 		}); err != nil {
 			return err
 		}
-		if err := rows("event", "SELECT id, entity, entity_id, actor, action, before_json, after_json, created_at FROM events ORDER BY id", func(scan rowScanner) (any, error) {
+		if err := rows("event", "SELECT id, entity, entity_id, actor, action, before_json, after_json, created_at, idempotency_key FROM events ORDER BY id", func(scan rowScanner) (any, error) {
 			r := dumpEvent{Record: "event"}
 			var before, after *string
-			if err := scan.Scan(&r.ID, &r.Entity, &r.EntityID, &r.Actor, &r.Action, &before, &after, &r.CreatedAt); err != nil {
+			if err := scan.Scan(&r.ID, &r.Entity, &r.EntityID, &r.Actor, &r.Action, &before, &after, &r.CreatedAt, &r.IdempotencyKey); err != nil {
 				return nil, err
 			}
 			if before != nil {
@@ -583,8 +586,8 @@ func importLine(tx *sql.Tx, record string, line []byte, schema int) error {
 			after = string(r.After)
 		}
 		_, err := tx.Exec(
-			"INSERT INTO events (id, entity, entity_id, actor, action, before_json, after_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-			r.ID, r.Entity, r.EntityID, r.Actor, r.Action, before, after, r.CreatedAt,
+			"INSERT INTO events (id, entity, entity_id, actor, action, before_json, after_json, created_at, idempotency_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+			r.ID, r.Entity, r.EntityID, r.Actor, r.Action, before, after, r.CreatedAt, r.IdempotencyKey,
 		)
 		return err
 	default:

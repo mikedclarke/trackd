@@ -666,7 +666,7 @@ func issueUpdate(args []string) error {
 		if err != nil {
 			return err
 		}
-		issue, err := c.AppendDescription(key, text, *actor)
+		issue, err := c.AppendDescription(key, client.DescriptionAppend{Text: text, Actor: *actor})
 		if err != nil {
 			return err
 		}
@@ -774,6 +774,7 @@ func issueAppend(args []string) error {
 	common := addCommon(fs)
 	text := fs.String("text", "", "text to add to the end of the description; use - to read stdin")
 	bodyAlias := fs.String("body", "", "alias for --text")
+	idempotencyKey := fs.String("idempotency-key", "", "repeat-safe key: a second append with the same key adds nothing")
 	actor := fs.String("actor", "", "actor recorded on the audit trail (default: token name)")
 	lead, err := parseArgs(fs, args, 1, "trackd issue append <key> --text <text>")
 	if err != nil {
@@ -794,7 +795,9 @@ func issueAppend(args []string) error {
 	if err != nil {
 		return err
 	}
-	issue, err := cl.AppendDescription(lead[0], body, *actor)
+	issue, err := cl.AppendDescription(lead[0], client.DescriptionAppend{
+		Text: body, Actor: *actor, IdempotencyKey: *idempotencyKey,
+	})
 	if err != nil {
 		return err
 	}
@@ -902,6 +905,7 @@ func commentEdit(args []string) error {
 	common := addCommon(fs)
 	bodyFlag := fs.String("body", "", "replacement body (required); use - to read stdin")
 	textAlias := fs.String("text", "", "alias for --body")
+	idempotencyKey := fs.String("idempotency-key", "", "repeat-safe key: a second edit with the same key changes nothing")
 	actor := fs.String("actor", "", "actor recorded on the audit trail (default: token name)")
 	lead, err := parseArgs(fs, args, 1, "trackd comment edit <id> --body <text> [flags]")
 	if err != nil {
@@ -926,7 +930,9 @@ func commentEdit(args []string) error {
 	if err != nil {
 		return err
 	}
-	comment, err := cl.UpdateComment(id, text, *actor)
+	comment, err := cl.UpdateComment(id, client.CommentEdit{
+		Body: text, Actor: *actor, IdempotencyKey: *idempotencyKey,
+	})
 	if err != nil {
 		return err
 	}

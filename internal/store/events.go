@@ -3,6 +3,7 @@ package store
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 )
@@ -13,6 +14,12 @@ import (
 var eventEntities = []string{"issue", "project", "milestone", "label", "token", "setting", "view"}
 
 func recordEvent(tx *sql.Tx, entity string, entityID int64, actor, action string, before, after any) error {
+	return recordKeyedEvent(tx, entity, entityID, actor, action, before, after, "")
+}
+
+// recordKeyedEvent records an event that carries the idempotency key of the
+// write it describes, which is what keyedWriteDone looks for on a repeat.
+func recordKeyedEvent(tx *sql.Tx, entity string, entityID int64, actor, action string, before, after any, idempotencyKey string) error {
 	var beforeJSON, afterJSON any
 	if before != nil {
 		b, err := json.Marshal(before)
@@ -29,10 +36,37 @@ func recordEvent(tx *sql.Tx, entity string, entityID int64, actor, action string
 		afterJSON = string(b)
 	}
 	_, err := tx.Exec(
-		"INSERT INTO events (entity, entity_id, actor, action, before_json, after_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-		entity, entityID, actor, action, beforeJSON, afterJSON, now(),
+		"INSERT INTO events (entity, entity_id, actor, action, before_json, after_json, created_at, idempotency_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+		entity, entityID, actor, action, beforeJSON, afterJSON, now(), nullable(idempotencyKey),
 	)
 	return err
+}
+
+// keyedWriteDone reports whether an idempotency key has already recorded this
+// write: an event of the given action on the given issue and, for a comment
+// edit, on the given comment. A key names one write, so finding it on any
+// other is a conflict: answering as if this write had happened would report a
+// change that was never made.
+func keyedWriteDone(tx *sql.Tx, idempotencyKey, action string, issueID, commentID int64) (bool, error) {
+	if idempotencyKey == "" {
+		return false, nil
+	}
+	var entity, gotAction string
+	var entityID, subjectID int64
+	err := tx.QueryRow(
+		"SELECT entity, entity_id, action, COALESCE(json_extract(after_json, '$.id'), 0) FROM events WHERE idempotency_key = ?",
+		idempotencyKey,
+	).Scan(&entity, &entityID, &gotAction, &subjectID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if entity != "issue" || entityID != issueID || gotAction != action || (commentID != 0 && subjectID != commentID) {
+		return false, fmt.Errorf("idempotency key %q was already used on another write: %w", idempotencyKey, ErrConflict)
+	}
+	return true, nil
 }
 
 // entity_key is resolved at read time rather than stored, so an event still

@@ -137,11 +137,28 @@ func (s *Store) UpdateIssue(key string, p IssuePatch, actor string) (*Issue, err
 			return nil, err
 		}
 	}
+	if p.Append != "" {
+		if strings.TrimSpace(p.Append) == "" {
+			return nil, errors.New("append text is required")
+		}
+		if p.Description != nil {
+			return nil, errors.New("description cannot be combined with an append: one replaces the text, the other adds to it")
+		}
+	}
 	var before, out *Issue
 	err := s.tx(func(tx *sql.Tx) error {
 		var err error
 		if before, err = loadIssue(tx, key); err != nil {
 			return err
+		}
+		// A repeat of a keyed update is answered before the version check:
+		// the version moved because of this very write.
+		done, err := keyedWriteDone(tx, p.IdempotencyKey, "issue.updated", before.ID, 0)
+		if err != nil {
+			return err
+		}
+		if done {
+			return errNoChange
 		}
 		if p.ExpectedVersion != nil && *p.ExpectedVersion != before.Version {
 			return fmt.Errorf("issue %s is at version %d, not %d: %w", before.Key, before.Version, *p.ExpectedVersion, ErrVersionConflict)
@@ -163,6 +180,16 @@ func (s *Store) UpdateIssue(key string, p IssuePatch, actor string) (*Issue, err
 				return fmt.Errorf("issue %s: %w", before.Key, ErrDescriptionReplace)
 			}
 			sets, args = append(sets, "description = ?"), append(args, *p.Description)
+		}
+		if p.Append != "" {
+			description := p.Append
+			if before.Description != "" {
+				description = before.Description + "\n\n" + p.Append
+			}
+			if err := validText("issue description after the append", description); err != nil {
+				return fmt.Errorf("issue %s: %w", before.Key, err)
+			}
+			sets, args = append(sets, "description = ?"), append(args, description)
 		}
 		if p.Priority != nil {
 			sets, args = append(sets, "priority = ?"), append(args, *p.Priority)
@@ -261,7 +288,7 @@ func (s *Store) UpdateIssue(key string, p IssuePatch, actor string) (*Issue, err
 		if sameIssue(before, out) {
 			return errNoChange
 		}
-		return recordEvent(tx, "issue", before.ID, actor, "issue.updated", before, out)
+		return recordKeyedEvent(tx, "issue", before.ID, actor, "issue.updated", before, out, p.IdempotencyKey)
 	})
 	if errors.Is(err, errNoChange) {
 		// A patch that changes nothing is not a write: no version bump, no
@@ -272,7 +299,8 @@ func (s *Store) UpdateIssue(key string, p IssuePatch, actor string) (*Issue, err
 	return out, err
 }
 
-// errNoChange rolls back an update whose result equals its starting point.
+// errNoChange rolls back an update that has nothing to write: its result
+// equals its starting point, or its idempotency key shows it already ran.
 var errNoChange = errors.New("no change")
 
 // sameIssue compares two loads of an issue, ignoring the two fields every
@@ -285,37 +313,13 @@ func sameIssue(a, b *Issue) bool {
 }
 
 // AppendDescription adds text to the end of an issue's description, the safe
-// way for one agent to add to another's notes.
-func (s *Store) AppendDescription(key, text, actor string) (*Issue, error) {
-	if strings.TrimSpace(text) == "" {
+// way for one agent to add to another's notes. It is an update that carries
+// only an append, so it shares the update's transaction and its key handling.
+func (s *Store) AppendDescription(key string, in AppendInput, actor string) (*Issue, error) {
+	if strings.TrimSpace(in.Text) == "" {
 		return nil, errors.New("append text is required")
 	}
-	var out *Issue
-	err := s.tx(func(tx *sql.Tx) error {
-		before, err := loadIssue(tx, key)
-		if err != nil {
-			return err
-		}
-		description := text
-		if before.Description != "" {
-			description = before.Description + "\n\n" + text
-		}
-		if err := validText("issue description after the append", description); err != nil {
-			return fmt.Errorf("issue %s: %w", before.Key, err)
-		}
-		if _, err := tx.Exec(
-			"UPDATE issues SET description = ?, updated_at = ?, version = version + 1 WHERE id = ?",
-			description, now(), before.ID,
-		); err != nil {
-			return err
-		}
-		out, err = loadIssue(tx, key)
-		if err != nil {
-			return err
-		}
-		return recordEvent(tx, "issue", before.ID, actor, "issue.updated", before, out)
-	})
-	return out, err
+	return s.UpdateIssue(key, IssuePatch{Append: in.Text, IdempotencyKey: in.IdempotencyKey}, actor)
 }
 
 func (s *Store) ListIssues(f IssueFilter) ([]Issue, error) {
@@ -652,11 +656,14 @@ func (s *Store) GetComment(id int64) (*Comment, error) {
 	return out, err
 }
 
-func (s *Store) UpdateComment(id int64, body, actor string) (*Comment, error) {
-	if strings.TrimSpace(body) == "" {
+// UpdateComment rewrites a comment body. A repeat carrying an idempotency key
+// the edit has already used returns the comment as it stands and records
+// nothing.
+func (s *Store) UpdateComment(id int64, in CommentEdit, actor string) (*Comment, error) {
+	if strings.TrimSpace(in.Body) == "" {
 		return nil, errors.New("comment body is required")
 	}
-	if err := validText("comment body", body); err != nil {
+	if err := validText("comment body", in.Body); err != nil {
 		return nil, err
 	}
 	var out *Comment
@@ -665,12 +672,20 @@ func (s *Store) UpdateComment(id int64, body, actor string) (*Comment, error) {
 		if err != nil {
 			return err
 		}
-		ts := now()
-		if _, err := tx.Exec("UPDATE comments SET body = ?, updated_at = ? WHERE id = ?", body, ts, id); err != nil {
-			return err
-		}
 		issue, err := loadIssue(tx, before.IssueKey)
 		if err != nil {
+			return err
+		}
+		done, err := keyedWriteDone(tx, in.IdempotencyKey, "comment.updated", issue.ID, id)
+		if err != nil {
+			return err
+		}
+		if done {
+			out = before
+			return nil
+		}
+		ts := now()
+		if _, err := tx.Exec("UPDATE comments SET body = ?, updated_at = ? WHERE id = ?", in.Body, ts, id); err != nil {
 			return err
 		}
 		if err := touchIssue(tx, issue.ID, ts); err != nil {
@@ -680,7 +695,7 @@ func (s *Store) UpdateComment(id int64, body, actor string) (*Comment, error) {
 		if err != nil {
 			return err
 		}
-		return recordEvent(tx, "issue", issue.ID, actor, "comment.updated", before, out)
+		return recordKeyedEvent(tx, "issue", issue.ID, actor, "comment.updated", before, out, in.IdempotencyKey)
 	})
 	return out, err
 }

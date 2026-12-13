@@ -122,6 +122,12 @@ type IssuePatch struct {
 	RemoveLabels       []string
 	ExpectedVersion    *int64
 	Archived           *bool
+	// Append adds text to the end of the description in the same transaction
+	// as the rest of the patch. It cannot be combined with Description.
+	Append string
+	// IdempotencyKey makes a repeat of this update a no-op that returns the
+	// issue as it stands: the key is kept on the update's audit event.
+	IdempotencyKey string
 }
 
 type IssueFilter struct {
@@ -147,6 +153,20 @@ type IssueFilter struct {
 type CommentInput struct {
 	Body           string
 	ParentID       int64
+	IdempotencyKey string
+}
+
+// AppendInput is text for the end of an issue description. A repeat carrying
+// the same IdempotencyKey adds nothing.
+type AppendInput struct {
+	Text           string
+	IdempotencyKey string
+}
+
+// CommentEdit is a replacement comment body. A repeat carrying the same
+// IdempotencyKey changes nothing and records nothing.
+type CommentEdit struct {
+	Body           string
 	IdempotencyKey string
 }
 

@@ -112,6 +112,20 @@ names the thing, not the request text, so a repeat whose other fields differ
 still returns what the key first stored. A comment key already used on another
 issue is a 409 `conflict`, because returning that comment would drop this one.
 
+The writes that change something already there take an `idempotency_key` too:
+an append (`POST /api/v1/issues/{key}/description`), an issue update
+(`PATCH /api/v1/issues/{key}`, and each item of a batch) and a comment edit
+(`PATCH /api/v1/comments/{id}`). The key is kept on the audit event the write
+records. A repeat carrying it writes nothing, records nothing, and answers 200
+with the issue or comment as it stands now, which may include later changes by
+others. The repeat is recognised before `expected_version` is checked, so an
+update that succeeded and is sent again is not a `version_conflict` against
+its own write. As with a create, the key names the write and not the request
+text. A key already used on another issue, another comment or another kind of
+write is a 409 `conflict`. An update that changed nothing recorded no event,
+so it did not use its key up. These keys are separate from the create and
+comment keys: the same string may name one create and one later write.
+
 `PATCH /api/v1/issues` applies several issue updates in one request:
 `{"updates": [{"key": "ACME-1", "status": "Done"}, {"key": "ACME-2",
 "add_labels": ["ready"], "expected_version": 4}, ...]}`, at most 100 items,
@@ -194,10 +208,15 @@ the REST endpoint and reports `removed` alongside the relations.
 a missing key can never turn an update into a new issue, and carries the same
 `append_description`, `add_labels`, `remove_labels`, `replace_description`
 (admin tokens only, as over REST), `expected_version` and `idempotency_key`
-fields as the API. The read tools are
+fields as the API. An update is one write: `append_description` and the other
+fields land together or not at all, `expected_version` guards all of it, and
+`idempotency_key` covers all of it, so a repeat of a keyed update changes
+nothing. `append_description` and `description` cannot be sent together. The
+read tools are
 annotated read-only, and nothing in the tool set is destructive. `save_issue`
-and `add_comment` are annotated as not idempotent: an unkeyed create, an
-`append_description` and a comment each add again when called twice.
+and `add_comment` are annotated as not idempotent: a create, an
+`append_description` or a comment sent without an `idempotency_key` adds again
+when called twice.
 
 For Claude Code, add to `.mcp.json`:
 

@@ -265,14 +265,14 @@ func strptr(s string) *string { return &s }
 func TestAppendDescription(t *testing.T) {
 	s := openTestStore(t)
 	issue := mustCreateIssue(t, s, IssueInput{Title: "Handoff"}, "pm")
-	first, err := s.AppendDescription(issue.Key, "context from pm", "pm")
+	first, err := s.AppendDescription(issue.Key, AppendInput{Text: "context from pm"}, "pm")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if first.Description != "context from pm" {
 		t.Errorf("first append = %q, want no leading separator", first.Description)
 	}
-	second, err := s.AppendDescription(issue.Key, "result from engineer", "engineer")
+	second, err := s.AppendDescription(issue.Key, AppendInput{Text: "result from engineer"}, "engineer")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -282,10 +282,10 @@ func TestAppendDescription(t *testing.T) {
 	if second.Version != 2 {
 		t.Errorf("version = %d after two appends, want 2", second.Version)
 	}
-	if _, err := s.AppendDescription(issue.Key, "   ", ""); err == nil {
+	if _, err := s.AppendDescription(issue.Key, AppendInput{Text: "   "}, ""); err == nil {
 		t.Error("empty append accepted")
 	}
-	if _, err := s.AppendDescription("TSK-404", "x", ""); !errors.Is(err, ErrNotFound) {
+	if _, err := s.AppendDescription("TSK-404", AppendInput{Text: "x"}, ""); !errors.Is(err, ErrNotFound) {
 		t.Errorf("append to a missing issue = %v, want ErrNotFound", err)
 	}
 	events, err := s.ListEvents("issue", issue.ID, 0)
@@ -350,7 +350,7 @@ func TestCommentThreadsAndEdits(t *testing.T) {
 	}
 
 	touch(issue.Key)
-	edited, err := s.UpdateComment(root.ID, "first, corrected", "pm")
+	edited, err := s.UpdateComment(root.ID, CommentEdit{Body: "first, corrected"}, "pm")
 	if err != nil || edited.Body != "first, corrected" {
 		t.Fatalf("edit = %+v, %v", edited, err)
 	}
@@ -361,10 +361,10 @@ func TestCommentThreadsAndEdits(t *testing.T) {
 	if after.UpdatedAt == stale {
 		t.Error("a comment edit must move the issue's updated_at")
 	}
-	if _, err := s.UpdateComment(9999, "x", ""); !errors.Is(err, ErrNotFound) {
+	if _, err := s.UpdateComment(9999, CommentEdit{Body: "x"}, ""); !errors.Is(err, ErrNotFound) {
 		t.Errorf("missing comment = %v, want ErrNotFound", err)
 	}
-	if _, err := s.UpdateComment(root.ID, "  ", ""); err == nil {
+	if _, err := s.UpdateComment(root.ID, CommentEdit{Body: "  "}, ""); err == nil {
 		t.Error("empty edit accepted")
 	}
 	events, err := s.ListEvents("issue", issue.ID, 0)
@@ -683,7 +683,7 @@ func TestTextLengthLimit(t *testing.T) {
 			return err
 		}},
 		{"append past the limit", func() error {
-			_, err := s.AppendDescription(issue.Key, strings.Repeat("y", limit), "pm")
+			_, err := s.AppendDescription(issue.Key, AppendInput{Text: strings.Repeat("y", limit)}, "pm")
 			return err
 		}},
 		{"add comment", func() error {
@@ -691,11 +691,11 @@ func TestTextLengthLimit(t *testing.T) {
 			return err
 		}},
 		{"edit comment", func() error {
-			_, err := s.UpdateComment(c.ID, over, "pm")
+			_, err := s.UpdateComment(c.ID, CommentEdit{Body: over}, "pm")
 			return err
 		}},
 	}
-	if _, err := s.AppendDescription(issue.Key, "already here", "pm"); err != nil {
+	if _, err := s.AppendDescription(issue.Key, AppendInput{Text: "already here"}, "pm"); err != nil {
 		t.Fatal(err)
 	}
 	for _, tc := range cases {

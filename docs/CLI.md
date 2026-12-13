@@ -140,9 +140,17 @@ for failures that happen instead of a server's answer rather than in it:
 | `degraded` | 6 | `trackd health` against a server reporting degraded health. The report is printed first; the exit code is what a monitor reads |
 
 The client gives a busy server and a refused connection three retries with
-250ms, 1s and 3s backoff, and times out a request after 10 seconds. A create is
-retried only when it carries an idempotency key, so a repeat can never make a
-duplicate.
+250ms, 1s and 3s backoff, and times out a request after 10 seconds. A create,
+a comment or an append is retried only when it carries an idempotency key, so
+a repeat can never make a duplicate: `issue create`, `issue comment`,
+`issue append` and `comment edit` all take `--idempotency-key`. An update is
+always retried. One carrying `--expected-version` is sent with a key the CLI
+generates, the same on every attempt, so when the first attempt went through
+and only its reply was lost, the retry comes back as that success and not as a
+version conflict. The generated key lasts for the one command: running the
+command again is a new update. `issue update --append` sends the append as a
+request of its own with no key; use `issue append --idempotency-key` for an
+append that must be safe to repeat.
 
 ## Server commands
 

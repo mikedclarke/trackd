@@ -258,6 +258,7 @@ type issuePatchReq struct {
 	AddLabels          []string  `json:"add_labels"`
 	RemoveLabels       []string  `json:"remove_labels"`
 	ExpectedVersion    *int64    `json:"expected_version"`
+	IdempotencyKey     string    `json:"idempotency_key"`
 	Archived           *bool     `json:"archived"`
 	Actor              string    `json:"actor"`
 }
@@ -316,6 +317,7 @@ func (s *Server) patchIssue(r *http.Request, key string, req issuePatchReq) (*st
 		RemoveLabels:       req.RemoveLabels,
 		ExpectedVersion:    req.ExpectedVersion,
 		Archived:           req.Archived,
+		IdempotencyKey:     req.IdempotencyKey,
 	}, act)
 }
 
@@ -388,8 +390,9 @@ func (s *Server) handleBatchPatchIssues(w http.ResponseWriter, r *http.Request) 
 }
 
 type descriptionAppendReq struct {
-	Append string `json:"append"`
-	Actor  string `json:"actor"`
+	Append         string `json:"append"`
+	IdempotencyKey string `json:"idempotency_key"`
+	Actor          string `json:"actor"`
 }
 
 // handleAppendDescription is the safe way to add to a description: it never
@@ -406,7 +409,10 @@ func (s *Server) handleAppendDescription(w http.ResponseWriter, r *http.Request)
 		writeStoreError(w, r, err)
 		return
 	}
-	issue, err := s.store.AppendDescription(r.PathValue("key"), req.Append, act)
+	issue, err := s.store.AppendDescription(r.PathValue("key"), store.AppendInput{
+		Text:           req.Append,
+		IdempotencyKey: req.IdempotencyKey,
+	}, act)
 	if err != nil {
 		writeStoreError(w, r, err)
 		return
@@ -465,8 +471,9 @@ func (s *Server) handleAddComment(w http.ResponseWriter, r *http.Request) {
 }
 
 type commentPatchReq struct {
-	Body  string `json:"body"`
-	Actor string `json:"actor"`
+	Body           string `json:"body"`
+	IdempotencyKey string `json:"idempotency_key"`
+	Actor          string `json:"actor"`
 }
 
 func (s *Server) handlePatchComment(w http.ResponseWriter, r *http.Request) {
@@ -494,7 +501,7 @@ func (s *Server) handlePatchComment(w http.ResponseWriter, r *http.Request) {
 		writeStoreError(w, r, errCommentAuthor)
 		return
 	}
-	comment, err := s.store.UpdateComment(id, req.Body, act)
+	comment, err := s.store.UpdateComment(id, store.CommentEdit{Body: req.Body, IdempotencyKey: req.IdempotencyKey}, act)
 	if err != nil {
 		writeStoreError(w, r, err)
 		return

@@ -30,10 +30,13 @@ has to make the mistakes harmless.
   every comment and audit event is attributed to it automatically. "Which agent
   did this" always has an answer, and with the `actor_from_token` setting on,
   only an admin token can put any other name on a write.
-- **Safe to retry.** Creates take an idempotency key, updates take an expected
-  version, every error carries a machine-readable code and the CLI maps them to
-  stable exit codes. Unknown JSON fields and unknown query parameters are
-  rejected, so a typo fails loudly instead of silently doing nothing.
+- **Safe to retry.** Creates, comments, description appends, comment edits and
+  issue updates take an idempotency key, so a write sent twice is made once.
+  Updates take an expected version, and when the reply to one is lost the
+  client's retry is answered as the write it already made, not as a conflict
+  with itself. Every error carries a machine-readable code and the CLI maps
+  them to stable exit codes. Unknown JSON fields and unknown query parameters
+  are rejected, so a typo fails loudly instead of silently doing nothing.
 - **One server, every agent, and you.** Not a per-repo file and not a hosted
   service: a single process on your own machine or private network that Claude
   Code, any other MCP or HTTP client, a local model and your phone all talk to,

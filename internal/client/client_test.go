@@ -307,11 +307,118 @@ func TestAppendIsNeverRetried(t *testing.T) {
 		writeJSON(t, w, 503, map[string]any{"error": "database is busy", "code": "busy"})
 	})
 	// Repeating an append would write the text twice.
-	if _, err := fast(c).AppendDescription("TSK-1", "more", "pm"); err == nil {
+	if _, err := fast(c).AppendDescription("TSK-1", DescriptionAppend{Text: "more", Actor: "pm"}); err == nil {
 		t.Fatal("want an error")
 	}
 	if got := calls.Load(); got != 1 {
 		t.Errorf("attempts = %d, want 1", got)
+	}
+}
+
+// A keyed append is safe to repeat, so it is retried, and every attempt
+// carries the caller's key.
+func TestKeyedAppendIsRetried(t *testing.T) {
+	var keys []any
+	c := serve(t, func(w http.ResponseWriter, r *http.Request) {
+		var got map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
+			t.Errorf("body: %v", err)
+		}
+		keys = append(keys, got["idempotency_key"])
+		if len(keys) == 1 {
+			writeJSON(t, w, 503, map[string]any{"error": "database is busy", "code": "busy"})
+			return
+		}
+		writeJSON(t, w, 200, map[string]any{"key": "TSK-1"})
+	})
+	if _, err := fast(c).AppendDescription("TSK-1", DescriptionAppend{Text: "more", IdempotencyKey: "append-1"}); err != nil {
+		t.Fatal(err)
+	}
+	if len(keys) != 2 || keys[0] != "append-1" || keys[1] != "append-1" {
+		t.Errorf("idempotency keys by attempt = %v, want append-1 twice", keys)
+	}
+}
+
+// An update guarded by an expected version is the one PATCH that is not safe
+// to send twice, so the client gives it a key and sends the same key on every
+// attempt. The server answers the repeat as the success the first attempt was.
+func TestUpdateWithExpectedVersionKeepsOneKeyAcrossAttempts(t *testing.T) {
+	var keys []any
+	c := serve(t, func(w http.ResponseWriter, r *http.Request) {
+		var got map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
+			t.Errorf("body: %v", err)
+		}
+		keys = append(keys, got["idempotency_key"])
+		if len(keys) == 1 {
+			writeJSON(t, w, 503, map[string]any{"error": "database is busy", "code": "busy"})
+			return
+		}
+		writeJSON(t, w, 200, map[string]any{"key": "TSK-1", "version": 4})
+	})
+	version := int64(3)
+	if _, err := fast(c).UpdateIssue("TSK-1", IssuePatch{Status: strp("Done"), ExpectedVersion: &version}); err != nil {
+		t.Fatal(err)
+	}
+	if len(keys) != 2 {
+		t.Fatalf("attempts = %d, want 2", len(keys))
+	}
+	first, _ := keys[0].(string)
+	if first == "" || keys[1] != keys[0] {
+		t.Errorf("idempotency keys by attempt = %v, want one generated key on both", keys)
+	}
+
+	// A caller's own key is kept, and a second call gets a key of its own.
+	keys = nil
+	if _, err := fast(c).UpdateIssue("TSK-1", IssuePatch{Status: strp("Done"), ExpectedVersion: &version, IdempotencyKey: "mine"}); err != nil {
+		t.Fatal(err)
+	}
+	if keys[0] != "mine" || keys[1] != "mine" {
+		t.Errorf("idempotency keys = %v, want the caller's own", keys)
+	}
+	keys = []any{"skip the 503"}
+	if _, err := fast(c).UpdateIssue("TSK-1", IssuePatch{Status: strp("Done"), ExpectedVersion: &version}); err != nil {
+		t.Fatal(err)
+	}
+	if second, _ := keys[1].(string); second == "" || second == first {
+		t.Errorf("second call's key = %q, want a fresh one (first was %q)", second, first)
+	}
+
+	// Without an expected version a PATCH names the values it sets and is safe
+	// to repeat as it is, so it carries no key.
+	keys = []any{"skip the 503"}
+	if _, err := fast(c).UpdateIssue("TSK-1", IssuePatch{Status: strp("Done")}); err != nil {
+		t.Fatal(err)
+	}
+	if keys[1] != nil {
+		t.Errorf("unguarded update sent idempotency_key %v", keys[1])
+	}
+
+	// A batch keys each guarded item, and only those.
+	var batch map[string]any
+	c = serve(t, func(w http.ResponseWriter, r *http.Request) {
+		if err := json.NewDecoder(r.Body).Decode(&batch); err != nil {
+			t.Errorf("body: %v", err)
+		}
+		writeJSON(t, w, 200, map[string]any{"results": []any{}})
+	})
+	if _, err := c.UpdateIssues([]IssueBatchUpdate{
+		{Key: "TSK-1", Patch: IssuePatch{Status: strp("Done"), ExpectedVersion: &version}},
+		{Key: "TSK-2", Patch: IssuePatch{Status: strp("Done")}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	items, _ := batch["updates"].([]any)
+	if len(items) != 2 {
+		t.Fatalf("batch body = %v", batch)
+	}
+	guarded, _ := items[0].(map[string]any)
+	plain, _ := items[1].(map[string]any)
+	if key, _ := guarded["idempotency_key"].(string); key == "" {
+		t.Errorf("guarded batch item carries no key: %v", guarded)
+	}
+	if _, ok := plain["idempotency_key"]; ok {
+		t.Errorf("unguarded batch item carries a key: %v", plain)
 	}
 }
 
@@ -385,6 +492,7 @@ func TestLabelAddRemoveAndAppendBodies(t *testing.T) {
 	var got map[string]any
 	c := serve(t, func(w http.ResponseWriter, r *http.Request) {
 		path, method = r.URL.Path, r.Method
+		got = nil // a decode into a map that holds the last request would merge the two
 		if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
 			t.Errorf("body: %v", err)
 		}
@@ -400,7 +508,7 @@ func TestLabelAddRemoveAndAppendBodies(t *testing.T) {
 		t.Error("labels replace was sent alongside the add and remove lists")
 	}
 
-	if _, err := c.AppendDescription("TSK-1", "another line", "pm"); err != nil {
+	if _, err := c.AppendDescription("TSK-1", DescriptionAppend{Text: "another line", Actor: "pm"}); err != nil {
 		t.Fatal(err)
 	}
 	if path != "/api/v1/issues/TSK-1/description" || method != "POST" {
@@ -408,6 +516,9 @@ func TestLabelAddRemoveAndAppendBodies(t *testing.T) {
 	}
 	if got["append"] != "another line" || got["actor"] != "pm" {
 		t.Errorf("append body = %v", got)
+	}
+	if _, ok := got["idempotency_key"]; ok {
+		t.Errorf("an append with no key sent one: %v", got)
 	}
 }
 
@@ -453,6 +564,7 @@ func TestCommentThreadAndEdit(t *testing.T) {
 	var got map[string]any
 	c := serve(t, func(w http.ResponseWriter, r *http.Request) {
 		path, method = r.URL.Path, r.Method
+		got = nil // a decode into a map that holds the last request would merge the two
 		if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
 			t.Errorf("body: %v", err)
 		}
@@ -469,7 +581,7 @@ func TestCommentThreadAndEdit(t *testing.T) {
 		t.Errorf("comment body = %v", got)
 	}
 
-	if _, err := c.UpdateComment(12, "edited", "pm"); err != nil {
+	if _, err := c.UpdateComment(12, CommentEdit{Body: "edited", Actor: "pm"}); err != nil {
 		t.Fatal(err)
 	}
 	if path != "/api/v1/comments/12" || method != "PATCH" {
@@ -477,6 +589,15 @@ func TestCommentThreadAndEdit(t *testing.T) {
 	}
 	if got["body"] != "edited" || got["actor"] != "pm" {
 		t.Errorf("edit body = %v", got)
+	}
+	if _, ok := got["idempotency_key"]; ok {
+		t.Errorf("an edit with no key sent one: %v", got)
+	}
+	if _, err := c.UpdateComment(12, CommentEdit{Body: "edited", IdempotencyKey: "edit-1"}); err != nil {
+		t.Fatal(err)
+	}
+	if got["idempotency_key"] != "edit-1" {
+		t.Errorf("keyed edit body = %v", got)
 	}
 }
 

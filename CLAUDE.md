@@ -80,7 +80,9 @@ changes from a view row or the issue page, plus creating and editing views).
   through `store.ParseTimestamp`.
 - The CLI never accepts a bare empty string as a value: clearing a field is an
   explicit `--clear-*` flag, and `-` reads stdin but fails when stdin is empty.
-- A create is only retried when it carries an idempotency key.
+- A create, a comment or an append is only retried when it carries an
+  idempotency key. An update guarded by `expected_version` is given one by the
+  client, so its retry is recognised by the server.
 
 ## Style
 

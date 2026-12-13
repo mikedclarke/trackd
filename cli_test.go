@@ -421,6 +421,51 @@ func TestCommentKeyRoutesToAdd(t *testing.T) {
 	}
 }
 
+// --idempotency-key on an append and on a comment edit reaches the request
+// body, and is left out of it when the flag is not given.
+func TestAppendAndCommentEditIdempotencyKeyFlag(t *testing.T) {
+	var got map[string]any
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = nil
+		if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
+			t.Errorf("body: %v", err)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if err := json.NewEncoder(w).Encode(map[string]any{"id": 7, "key": "TSK-1", "issue_key": "TSK-1"}); err != nil {
+			t.Errorf("writing response: %v", err)
+		}
+	}))
+	defer ts.Close()
+	t.Setenv("TRACKD_TOKEN", "td_test")
+	t.Setenv("TRACKD_URL", ts.URL)
+
+	for _, tc := range []struct {
+		name string
+		run  func() error
+		want any
+	}{
+		{"append with a key", func() error {
+			return issueAppend([]string{"TSK-1", "--text", "notes", "--idempotency-key", "append-1"})
+		}, "append-1"},
+		{"append without", func() error { return issueAppend([]string{"TSK-1", "--text", "notes"}) }, nil},
+		{"comment edit with a key", func() error {
+			return cmdComment([]string{"edit", "7", "--body", "revised", "--idempotency-key", "edit-1"})
+		}, "edit-1"},
+		{"comment edit without", func() error { return cmdComment([]string{"edit", "7", "--body", "revised"}) }, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			captureStdout(t, func() {
+				if err := tc.run(); err != nil {
+					t.Errorf("command = %v", err)
+				}
+			})
+			if got["idempotency_key"] != tc.want {
+				t.Errorf("idempotency_key in the body = %v, want %v", got["idempotency_key"], tc.want)
+			}
+		})
+	}
+}
+
 // `trackd comment list <key>` lists an issue's comments with their ids so a
 // caller does not have to guess one.
 func TestCommentList(t *testing.T) {

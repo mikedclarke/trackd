@@ -122,7 +122,7 @@ type mcpSaveIssueIn struct {
 	Key                string    `json:"key,omitempty" jsonschema:"issue key to update; required with mode update, rejected with mode create"`
 	Title              *string   `json:"title,omitempty" jsonschema:"issue title; required with mode create"`
 	Description        *string   `json:"description,omitempty" jsonschema:"issue description in markdown; on update it needs replace_description, because descriptions are append-only"`
-	AppendDescription  string    `json:"append_description,omitempty" jsonschema:"text to add to the end of the description, the safe way to add to another agent's notes"`
+	AppendDescription  string    `json:"append_description,omitempty" jsonschema:"text to add to the end of the description, the safe way to add to another agent's notes; it is written together with the other fields of the update or not at all"`
 	ReplaceDescription bool      `json:"replace_description,omitempty" jsonschema:"allow description to overwrite an existing description instead of appending; admin tokens only"`
 	Status             *string   `json:"status,omitempty" jsonschema:"a status name; list_statuses gives the set"`
 	Priority           *int      `json:"priority,omitempty" jsonschema:"priority 0-4: 0 none, 1 urgent, 2 high, 3 medium, 4 low"`
@@ -136,7 +136,7 @@ type mcpSaveIssueIn struct {
 	AddLabels          []string  `json:"add_labels,omitempty" jsonschema:"label names to add, which cannot be combined with labels"`
 	RemoveLabels       []string  `json:"remove_labels,omitempty" jsonschema:"label names to remove, which cannot be combined with labels"`
 	ExpectedVersion    *int64    `json:"expected_version,omitempty" jsonschema:"fail with a version conflict unless the issue is still at this version"`
-	IdempotencyKey     string    `json:"idempotency_key,omitempty" jsonschema:"on create, a repeat with the same key returns the original issue instead of a duplicate"`
+	IdempotencyKey     string    `json:"idempotency_key,omitempty" jsonschema:"on create, a repeat with the same key returns the original issue instead of a duplicate; on update, a repeat with the same key changes nothing and returns the issue as it stands"`
 	Archived           *bool     `json:"archived,omitempty" jsonschema:"archive or unarchive the issue"`
 	Actor              string    `json:"actor,omitempty" jsonschema:"actor recorded on the audit trail; defaults to the API token's name"`
 }
@@ -353,8 +353,8 @@ func (s *Server) newMCPServer(tokenActor, role string) *mcp.Server {
 
 	mcp.AddTool(srv, &mcp.Tool{
 		Name: "save_issue",
-		// Not idempotent: an unkeyed create and an append_description add
-		// each time they are called.
+		// Not idempotent: a create or an append_description without an
+		// idempotency key adds each time it is called.
 		Annotations: writeTool(false),
 		Description: "Create an issue with mode create (title required, key rejected) or change one with mode update (key required); only the fields you pass change, descriptions are append-only unless replace_description is set (which needs an admin token), and every label name must already exist.",
 		InputSchema: enumSchema[mcpSaveIssueIn](map[string][]any{"mode": {"create", "update"}}),
@@ -403,12 +403,8 @@ func (s *Server) newMCPServer(tokenActor, role string) *mcp.Server {
 			if in.ReplaceDescription && role != roleAdmin {
 				return nil, store.Issue{}, mcpError(errAdminOnly)
 			}
-			var appended *store.Issue
-			if in.AppendDescription != "" {
-				if appended, err = s.store.AppendDescription(in.Key, in.AppendDescription, act); err != nil {
-					return nil, store.Issue{}, mcpError(err)
-				}
-			}
+			// The append travels in the patch, so it and the other fields
+			// are one transaction under one expected_version.
 			patch := store.IssuePatch{
 				Title:              in.Title,
 				Description:        in.Description,
@@ -425,17 +421,11 @@ func (s *Server) newMCPServer(tokenActor, role string) *mcp.Server {
 				RemoveLabels:       in.RemoveLabels,
 				ExpectedVersion:    in.ExpectedVersion,
 				Archived:           in.Archived,
+				Append:             in.AppendDescription,
+				IdempotencyKey:     in.IdempotencyKey,
 			}
 			if mcpPatchEmpty(patch) {
-				if appended != nil {
-					return nil, *appended, nil
-				}
 				return nil, store.Issue{}, mcpError(errors.New("nothing to update: pass at least one field"))
-			}
-			// The append has already bumped the version, so an
-			// expected_version sent alongside it would now be stale.
-			if appended != nil {
-				patch.ExpectedVersion = nil
 			}
 			updated, err := s.store.UpdateIssue(in.Key, patch, act)
 			if err != nil {
@@ -749,7 +739,7 @@ func mcpPatchEmpty(p store.IssuePatch) bool {
 	return p.Title == nil && p.Description == nil && p.Status == nil && p.Priority == nil &&
 		p.Project == nil && p.Parent == nil && p.Assignee == nil && p.Milestone == nil &&
 		p.DueDate == nil && p.Labels == nil && p.Archived == nil &&
-		len(p.AddLabels) == 0 && len(p.RemoveLabels) == 0
+		len(p.AddLabels) == 0 && len(p.RemoveLabels) == 0 && p.Append == ""
 }
 
 func strOr(p *string) string {

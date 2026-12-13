@@ -7,6 +7,36 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+Schema 6: the first start of this build migrates the database (one new column
+on the audit events), after the usual automatic snapshot. An older binary
+refuses a migrated database. The CLI of this build needs a server of this
+build for `issue append --idempotency-key`, `comment edit --idempotency-key`
+and `issue update --expected-version`: an older server refuses the
+`idempotency_key` field as unknown (400).
+
+### Added
+
+- An idempotency key on a description append, a comment edit and an issue
+  update, over REST (`idempotency_key` on `POST /issues/{key}/description`,
+  `PATCH /issues/{key}`, each batch item, and `PATCH /comments/{id}`), in the
+  CLI (`issue append --idempotency-key`, `comment edit --idempotency-key`) and
+  over MCP (`save_issue` with mode `update`). A repeat carrying the key writes
+  nothing and returns the issue or comment as it stands. The key is kept on
+  the audit event, so it survives an export and import. A key already used on
+  another write is a 409 `conflict`.
+
+### Fixed
+
+- MCP `save_issue` with `append_description` and other fields is one
+  transaction. Before, the append was committed first, so a refused field
+  left the appended text behind, and `expected_version` was dropped whenever
+  an append was sent with it. `append_description` together with
+  `description` is now refused as a validation error.
+- An update with `expected_version` that succeeded but whose reply was lost no
+  longer comes back from the client's retry as a version conflict with its own
+  write: the client sends such an update with a generated idempotency key and
+  the server recognises the repeat.
+
 ## [0.8.0] - 2026-11-22
 
 A security and data-safety release. Four changes can refuse a request that

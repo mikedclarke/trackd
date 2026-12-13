@@ -75,9 +75,11 @@ func (c *Client) Do(method, path string, query url.Values, body, out any) error 
 	if len(query) > 0 {
 		u += "?" + query.Encode()
 	}
-	// A POST creates something. Repeating one without an idempotency key could
-	// create it twice, so only POSTs carrying a key are retried; every other
-	// method is idempotent by contract.
+	// A POST creates or appends something. Repeating one without an
+	// idempotency key could do it twice, so only POSTs carrying a key are
+	// retried. Every other method is safe to repeat: a GET reads, and a PATCH
+	// sets fields to the values it names, except one guarded by an expected
+	// version, which the typed call gives a key of its own.
 	repeatable := method != http.MethodPost || hasIdempotencyKey(payload)
 	for attempt := 0; ; attempt++ {
 		if attempt > 0 {
@@ -187,7 +189,7 @@ func apiErrorFrom(status int, statusText string, body []byte) error {
 }
 
 // hasIdempotencyKey reports whether a request body carries a non-empty
-// idempotency key, which is what makes a create safe to repeat.
+// idempotency key, which is what makes a create or an append safe to repeat.
 func hasIdempotencyKey(payload []byte) bool {
 	var probe struct {
 		Key string `json:"idempotency_key"`

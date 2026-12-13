@@ -33,9 +33,13 @@ The data model and the rules trackd enforces on it. The README has the short ver
   overwriting. Leave it out and the last writer wins, as before. A patch that
   changes nothing (a label the issue already has, its current priority) is
   not a write: the version stays and no event is recorded.
-- **Idempotency keys make creates safe to repeat.** Pass `--idempotency-key` when
+- **Idempotency keys make writes safe to repeat.** Pass `--idempotency-key` when
   creating an issue or a comment; a second create with the same key returns the
-  first record rather than making a duplicate.
+  first record rather than making a duplicate. `issue append` and
+  `comment edit` take one too: a second append with the same key adds nothing,
+  and a second edit records nothing. An update with `--expected-version` gets a
+  key from the CLI on its own, so its retry after a lost reply is recognised as
+  the update that already went through.
 - **Assignees** are free-form names, a person or an agent. Filter by them
   everywhere (`trackd issue list --assignee pm`); routing work between humans
   and agents is the point.
