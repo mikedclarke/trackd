@@ -45,6 +45,7 @@
       <p class="dim">No comments yet.</p>
       {{end}}
       <p class="row-open"><a href="/ui/issue/{{$issue.Key}}">open {{$issue.Key}}</a></p>
+      {{if $.CanWrite}}
       <form class="row-form" method="post" action="/ui/issue/{{$issue.Key}}/action">
         <input type="hidden" name="back" value="{{$.Back}}#{{$issue.Key}}">
         <input type="hidden" name="view" value="{{$.View.Name}}">
@@ -73,6 +74,7 @@
           </div>
         </details>
       </form>
+      {{end}}
     </div>
   </details>
   {{end}}

@@ -284,13 +284,16 @@ func toMCPEvents(events []store.Event) ([]mcpEvent, error) {
 	return out, nil
 }
 
+// newMCPServer builds the tool set for one caller. addTool leaves out every
+// tool the caller's role may not use, so a read-only token is offered the
+// read tools and nothing else.
 func (s *Server) newMCPServer(tokenActor, role string) *mcp.Server {
 	srv := mcp.NewServer(&mcp.Implementation{Name: "trackd", Title: "trackd", Version: s.version}, nil)
 	resolve := func(explicit string) (string, error) {
 		return s.resolveActor(tokenActor, role, explicit)
 	}
 
-	mcp.AddTool(srv, &mcp.Tool{
+	addTool(srv, role, actRead, &mcp.Tool{
 		Name:        "list_issues",
 		Annotations: readOnlyTool(),
 		Description: "List issues filtered by any combination of status names, status types (triage, backlog, unstarted, started, completed, canceled), project, labels, parent, assignee, milestone, priorities, creator, text query and timestamps, ordered by updated, created or priority; or pass view to start from a saved view's filter. A full page carries next_offset: pass it as offset to read the next page; null means there are no more.",
@@ -324,7 +327,7 @@ func (s *Server) newMCPServer(tokenActor, role string) *mcp.Server {
 		return nil, mcpIssuesOut{Issues: issues, NextOffset: nextOffset(filter, len(issues))}, nil
 	})
 
-	mcp.AddTool(srv, &mcp.Tool{
+	addTool(srv, role, actRead, &mcp.Tool{
 		Name:        "get_issue",
 		Annotations: readOnlyTool(),
 		Description: "Get one issue by key together with its comments and its relations.",
@@ -351,7 +354,7 @@ func (s *Server) newMCPServer(tokenActor, role string) *mcp.Server {
 		return nil, mcpIssueDetailOut{Issue: *issue, Comments: comments, Relations: relations}, nil
 	})
 
-	mcp.AddTool(srv, &mcp.Tool{
+	addTool(srv, role, actWrite, &mcp.Tool{
 		Name: "save_issue",
 		// Not idempotent: a create or an append_description without an
 		// idempotency key adds each time it is called.
@@ -400,8 +403,10 @@ func (s *Server) newMCPServer(tokenActor, role string) *mcp.Server {
 			if in.Key == "" {
 				return nil, store.Issue{}, mcpError(errors.New("mode update needs a key"))
 			}
-			if in.ReplaceDescription && role != roleAdmin {
-				return nil, store.Issue{}, mcpError(errAdminOnly)
+			if in.ReplaceDescription {
+				if err := permit(role, actReplaceDescription); err != nil {
+					return nil, store.Issue{}, mcpError(err)
+				}
 			}
 			// The append travels in the patch, so it and the other fields
 			// are one transaction under one expected_version.
@@ -437,7 +442,7 @@ func (s *Server) newMCPServer(tokenActor, role string) *mcp.Server {
 		}
 	})
 
-	mcp.AddTool(srv, &mcp.Tool{
+	addTool(srv, role, actWrite, &mcp.Tool{
 		Name: "add_comment",
 		// A repeat without an idempotency key adds a second comment, so this
 		// one is honestly not idempotent.
@@ -459,7 +464,7 @@ func (s *Server) newMCPServer(tokenActor, role string) *mcp.Server {
 		return nil, *comment, nil
 	})
 
-	mcp.AddTool(srv, &mcp.Tool{
+	addTool(srv, role, actRead, &mcp.Tool{
 		Name:        "list_projects",
 		Annotations: readOnlyTool(),
 		Description: "List projects with their status, labels and dates, optionally including archived ones.",
@@ -474,7 +479,7 @@ func (s *Server) newMCPServer(tokenActor, role string) *mcp.Server {
 		return nil, mcpProjectsOut{Projects: projects}, nil
 	})
 
-	mcp.AddTool(srv, &mcp.Tool{
+	addTool(srv, role, actWrite, &mcp.Tool{
 		Name:        "save_project",
 		Annotations: writeTool(true),
 		Description: "Create a project (omit slug, pass name) or change one (pass slug), where status is one of backlog, planned, started, paused, completed or canceled and only the fields you pass change.",
@@ -518,7 +523,7 @@ func (s *Server) newMCPServer(tokenActor, role string) *mcp.Server {
 		return nil, *project, nil
 	})
 
-	mcp.AddTool(srv, &mcp.Tool{
+	addTool(srv, role, actRead, &mcp.Tool{
 		Name:        "list_milestones",
 		Annotations: readOnlyTool(),
 		Description: "List milestones with their target dates, optionally narrowed to one project or including archived ones.",
@@ -533,7 +538,7 @@ func (s *Server) newMCPServer(tokenActor, role string) *mcp.Server {
 		return nil, mcpMilestonesOut{Milestones: milestones}, nil
 	})
 
-	mcp.AddTool(srv, &mcp.Tool{
+	addTool(srv, role, actWrite, &mcp.Tool{
 		Name:        "save_milestone",
 		Annotations: writeTool(true),
 		Description: "Create a milestone (omit id, pass project and name) or change one (pass id), where only the fields you pass change.",
@@ -566,7 +571,7 @@ func (s *Server) newMCPServer(tokenActor, role string) *mcp.Server {
 		return nil, *milestone, nil
 	})
 
-	mcp.AddTool(srv, &mcp.Tool{
+	addTool(srv, role, actWrite, &mcp.Tool{
 		Name:        "save_relation",
 		Annotations: writeTool(true),
 		Description: "Link two issues with a relation of type blocks, relates or duplicate, or unlink them by passing remove. Unlinking is idempotent: removed reports whether there was a relation there.",
@@ -597,7 +602,7 @@ func (s *Server) newMCPServer(tokenActor, role string) *mcp.Server {
 		return nil, mcpRelationsOut{Relations: relations, Removed: removed}, nil
 	})
 
-	mcp.AddTool(srv, &mcp.Tool{
+	addTool(srv, role, actRead, &mcp.Tool{
 		Name:        "list_labels",
 		Annotations: readOnlyTool(),
 		Description: "List every label that exists, which is the set an issue or project write may draw on.",
@@ -612,7 +617,7 @@ func (s *Server) newMCPServer(tokenActor, role string) *mcp.Server {
 		return nil, mcpLabelsOut{Labels: labels}, nil
 	})
 
-	mcp.AddTool(srv, &mcp.Tool{
+	addTool(srv, role, actRead, &mcp.Tool{
 		Name:        "list_statuses",
 		Annotations: readOnlyTool(),
 		Description: "List the workflow statuses in board order with the type of each: triage, backlog, unstarted, started, completed or canceled.",
@@ -627,7 +632,7 @@ func (s *Server) newMCPServer(tokenActor, role string) *mcp.Server {
 		return nil, mcpStatusesOut{Statuses: statuses}, nil
 	})
 
-	mcp.AddTool(srv, &mcp.Tool{
+	addTool(srv, role, actRead, &mcp.Tool{
 		Name:        "list_views",
 		Annotations: readOnlyTool(),
 		Description: "List the saved views this token may open: every shared view plus its own private ones. Pass a view's name to list_issues to apply it.",
@@ -639,7 +644,7 @@ func (s *Server) newMCPServer(tokenActor, role string) *mcp.Server {
 		return nil, mcpViewsOut{Views: views}, nil
 	})
 
-	mcp.AddTool(srv, &mcp.Tool{
+	addTool(srv, role, actWrite, &mcp.Tool{
 		Name:        "save_view",
 		Annotations: writeTool(true),
 		Description: "Create a saved view with mode create (name and filter required) or change one with mode update (name required; filter and quick_actions are replaced whole; only the owner or an admin may change a view). A view is a named issue filter anyone can open by name, with optional quick actions offered on each of its rows in the web board.",
@@ -693,7 +698,7 @@ func (s *Server) newMCPServer(tokenActor, role string) *mcp.Server {
 		}
 	})
 
-	mcp.AddTool(srv, &mcp.Tool{
+	addTool(srv, role, actRead, &mcp.Tool{
 		Name:        "list_activity",
 		Annotations: readOnlyTool(),
 		Description: "Read the audit feed oldest first, filtered by timestamp, entity kind (issue, project, milestone, label, token, setting, view), issue keys or an after_id cursor, so a caller can page forward without missing an event.",

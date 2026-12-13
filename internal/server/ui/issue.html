@@ -25,7 +25,7 @@
 
   {{if .Issue.Description}}<div class="description">{{.Issue.Description}}</div>{{end}}
 
-  {{if not .Issue.ArchivedAt}}
+  {{if and .CanWrite (not .Issue.ArchivedAt)}}
   <form class="action-form" method="post" action="/ui/issue/{{.Issue.Key}}/action">
     <input type="hidden" name="back" value="/ui/issue/{{.Issue.Key}}">
     <input type="hidden" name="expected_version" value="{{.Issue.Version}}">
@@ -59,13 +59,14 @@
   <div class="comments">
     {{range .Comments}}
     <div class="comment">
-      <div class="comment-head"><span class="actor">{{if .Actor}}{{.Actor}}{{else}}unknown{{end}}</span> <span class="when">{{shortTime .CreatedAt}}</span> <button type="button" class="use-reply" data-body="{{.Body}}" title="copy this comment into the reply box">use as reply</button></div>
+      <div class="comment-head"><span class="actor">{{if .Actor}}{{.Actor}}{{else}}unknown{{end}}</span> <span class="when">{{shortTime .CreatedAt}}</span>{{if $.CanWrite}} <button type="button" class="use-reply" data-body="{{.Body}}" title="copy this comment into the reply box">use as reply</button>{{end}}</div>
       <div class="comment-body">{{.Body}}</div>
     </div>
     {{end}}
   </div>
   {{end}}
 
+  {{if .CanWrite}}
   <form class="comment-form" method="post" action="/ui/issue/{{.Issue.Key}}/comments">
     <textarea id="comment-body" name="body" rows="4" placeholder="Write a comment…" required></textarea>
     <div class="comment-form-foot">
@@ -82,6 +83,7 @@
       });
     }
   </script>
+  {{end}}
 
   {{if .Events}}
   <h2>activity</h2>

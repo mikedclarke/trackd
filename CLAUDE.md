@@ -30,7 +30,8 @@ changes from a view row or the issue page, plus creating and editing views).
   lock, and the operator settings (`settings.go`: the known keys and their
   validation). All writes go through this package.
 - `internal/server`: HTTP layer. REST API and bearer auth (`handlers.go`,
-  `views.go`), MCP endpoint (`mcp.go`), embedded web UI (`ui.go` for auth,
+  `views.go`), the role rule table (`roles.go`), MCP endpoint (`mcp.go`),
+  embedded web UI (`ui.go` for auth,
   board and issue page; `ui_views.go` for view pages, the view editor and the
   one form-post write path `POST /ui/issue/{key}/action`; templates in `ui/`),
   backup scheduler, health checker
@@ -53,6 +54,12 @@ changes from a view row or the issue page, plus creating and editing views).
   was rendered on, and records the same audit event. No UI-only write paths.
 - **Views are owned.** Only the owner token or an admin changes a view; a
   private view answers 404 to anyone else. Archiving frees the name.
+- **Role rules live in one file.** `internal/server/roles.go` holds the table
+  of what `read-only`, `agent` and `admin` may do, and `permit` is the only
+  code that decides it. A new REST route or web page goes in `apiRoutes` or
+  `uiRoutes` with its action, and a new MCP tool is added with `addTool`:
+  nothing reaches a handler any other way. A rule on a field inside a request
+  is a new action checked with `permit`, never a role compared in a handler.
 - **One writer.** `serve` holds an exclusive advisory lock on the database file.
   Commands that only read (`export`, `backup`, `token list`, `setting list|get`)
   open read-only; commands that write (`token add`, `token revoke`,

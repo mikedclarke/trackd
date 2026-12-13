@@ -200,8 +200,10 @@ func (s *Server) uiView(w http.ResponseWriter, r *http.Request) {
 			prev += "?offset=" + strconv.Itoa(offset-viewPageLimit)
 		}
 	}
+	canWrite := permit(role, actWrite) == nil
 	s.render(w, viewTemplate, map[string]any{
 		"Title":    view.Name,
+		"CanWrite": canWrite,
 		"View":     view,
 		"Views":    tabs,
 		"Current":  view.Name,
@@ -213,7 +215,7 @@ func (s *Server) uiView(w http.ResponseWriter, r *http.Request) {
 		"Statuses": statuses,
 		"Labels":   labels,
 		"Actor":    actor,
-		"CanEdit":  canEditView(view, actor, role),
+		"CanEdit":  canWrite && canEditView(view, actor, role),
 		"Back":     self,
 		"Notice":   noticeFrom(r.URL.Query()),
 		"Filter":   describeViewFilter(view.Filter),
@@ -429,10 +431,12 @@ func (s *Server) renderViewForm(w http.ResponseWriter, r *http.Request, f *viewF
 	}
 	w.WriteHeader(status)
 	s.render(w, viewFormTemplate, map[string]any{
-		"Title":   title,
-		"Views":   tabs,
-		"Current": f.Original,
-		"Form":    f,
+		"Title": title,
+		// Only a role that may write reaches a view form.
+		"CanWrite": true,
+		"Views":    tabs,
+		"Current":  f.Original,
+		"Form":     f,
 	})
 }
 

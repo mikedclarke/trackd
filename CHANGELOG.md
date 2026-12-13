@@ -7,8 +7,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-Schema 6: the first start of this build migrates the database (one new column
-on the audit events), after the usual automatic snapshot. An older binary
+Schema 7: the first start of this build migrates the database (one new column
+on the audit events, and the tokens table rebuilt to allow a third role),
+after the usual automatic snapshot. An older binary
 refuses a migrated database. The CLI of this build needs a server of this
 build for `issue append --idempotency-key`, `comment edit --idempotency-key`
 and `issue update --expected-version`: an older server refuses the
@@ -16,6 +17,15 @@ and `issue update --expected-version`: an older server refuses the
 
 ### Added
 
+- A `read-only` token role (`trackd token add <name> --role read-only`) for a
+  dashboard, a monitor or a shared screen. It reads everything and changes
+  nothing: every `POST` and `PATCH` under `/api/v1` is a 403 `forbidden` (CLI
+  exit 4), the MCP endpoint offers it the eight read tools only, and the web
+  board shows it every page with no form and refuses every form post.
+- The role rules are one table, in `internal/server/roles.go`, written out in
+  the README and in docs/API.md. Every REST route, web page and MCP tool names
+  the action it performs where it is registered and is checked before its
+  handler runs. What an `agent` and an `admin` token may do is unchanged.
 - An idempotency key on a description append, a comment edit and an issue
   update, over REST (`idempotency_key` on `POST /issues/{key}/description`,
   `PATCH /issues/{key}`, each batch item, and `PATCH /comments/{id}`), in the

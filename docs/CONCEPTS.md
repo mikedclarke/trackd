@@ -76,9 +76,14 @@ The data model and the rules trackd enforces on it. The README has the short ver
   dates (due, start, target) are plain `YYYY-MM-DD`.
 - **Tokens are identities.** Mint one per agent (`trackd token add pm`). Writes
   are attributed to the token's name unless the request passes an explicit
-  `actor`. Roles: `agent` (the default) or `admin`. Every write is open to both
-  except one: replacing or clearing a description, which needs `admin`. Give the
-  agents `agent` tokens and keep an `admin` token for yourself.
+  `actor`. Roles: `agent` (the default), `admin` or `read-only`
+  (`trackd token add dashboard --role read-only`). Every write is open to
+  `agent` and `admin` except one: replacing or clearing a description, which
+  needs `admin`. A `read-only` token reads everything and changes nothing: any
+  write is a 403 (`forbidden`, CLI exit 4), the board shows it no forms, and
+  MCP offers it the read tools only. Give the agents `agent` tokens, keep an
+  `admin` token for yourself, and use `read-only` for a dashboard or a shared
+  screen. The table is in [API.md](API.md#roles).
   By default any token may name any `actor`, which suits one person running
   several agents. When the name on a write has to be trusted, turn on
   `actor_from_token` (below): an `agent` token may then only name itself (or

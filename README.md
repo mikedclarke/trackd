@@ -115,9 +115,32 @@ integer version and a full activity log. Descriptions are append-only. Labels
 are added and removed, not replaced, and must exist before use. Statuses have a
 type (`triage`, `backlog`, `unstarted`, `started`, `completed`, `canceled`).
 Projects carry milestones and dates. Views are saved filters with optional
-one-tap quick actions. Tokens are identities with a role, `agent` or `admin`.
-Settings live in the database. The full rules, with every flag and edge case,
-are in [docs/CONCEPTS.md](docs/CONCEPTS.md).
+one-tap quick actions. Tokens are identities with a role, `agent`, `admin` or
+`read-only`. Settings live in the database. The full rules, with every flag and
+edge case, are in [docs/CONCEPTS.md](docs/CONCEPTS.md).
+
+### Roles
+
+Every token has one role, set when it is minted
+(`trackd token add <name> --role agent|admin|read-only`, `agent` by default).
+
+| What a token may do | `read-only` | `agent` | `admin` |
+|---|---|---|---|
+| Read: every `GET`, the MCP read tools, the web board's pages | yes | yes | yes |
+| Change: create and update issues, projects, milestones, labels and views; append to a description, comment, link and unlink issues; archive and unarchive; the board's forms | no | yes | yes |
+| Replace or clear a description that is already written | no | no | yes |
+
+A refusal is a 403 `forbidden` and the CLI exits 4; nothing is written. A
+`read-only` token is for a dashboard, a monitor or a shared screen: it signs in
+to the board and sees every page with no form on it, and over MCP it is offered
+the read tools only. Give agents `agent` tokens and keep an `admin` token for
+yourself.
+
+Three more rules go by who owns the thing, and an `admin` token passes each: a
+comment is edited by the token that wrote it, a view is changed by its owner
+(and a private view is seen by its owner only), and with the
+`actor_from_token` setting on a write carries the token's own name. The whole
+table is enforced in one file, `internal/server/roles.go`.
 
 ## Interfaces
 
@@ -131,7 +154,7 @@ Everything is under `/api/v1` with bearer auth. Issues, comments, relations, pro
 
 ### MCP
 
-Streamable HTTP at `/mcp`, same bearer auth, fourteen tools (`list_issues`, `get_issue`, `save_issue`, `add_comment`, `list_projects`, `save_project`, `list_milestones`, `save_milestone`, `list_labels`, `list_statuses`, `save_relation`, `list_views`, `save_view`, `list_activity`). Read tools are annotated read-only and nothing in the set is destructive. For Claude Code, add to `.mcp.json`:
+Streamable HTTP at `/mcp`, same bearer auth, fourteen tools (`list_issues`, `get_issue`, `save_issue`, `add_comment`, `list_projects`, `save_project`, `list_milestones`, `save_milestone`, `list_labels`, `list_statuses`, `save_relation`, `list_views`, `save_view`, `list_activity`). Read tools are annotated read-only and nothing in the set is destructive. The tool list follows the token's role: a `read-only` token is offered the eight read tools and no others. For Claude Code, add to `.mcp.json`:
 
 ```json
 {
@@ -150,7 +173,8 @@ Streamable HTTP at `/mcp`, same bearer auth, fourteen tools (`list_issues`, `get
 Server-rendered, embedded in the binary, and usable from a phone. A board
 grouped by status with project/label/assignee filters, a tab for every saved
 view, and an issue page with description, comments, relations, and the audit
-trail. Sign in once with any API token.
+trail. Sign in once with any API token; a `read-only` token gets the same
+pages with no forms on them.
 
 A view page is the place to work a queue: each row opens inline to show the
 latest comment, a reply box, the view's quick-action buttons, and a status,

@@ -291,8 +291,10 @@ var errEmptyPatch = errors.New("empty patch: no fields to update")
 func (s *Server) patchIssue(r *http.Request, key string, req issuePatchReq) (*store.Issue, error) {
 	// The CLI's --clear-description is this same field with an empty
 	// description beside it, so one check covers both ways of losing the text.
-	if req.ReplaceDescription && tokenRole(r) != roleAdmin {
-		return nil, errAdminOnly
+	if req.ReplaceDescription {
+		if err := permit(tokenRole(r), actReplaceDescription); err != nil {
+			return nil, err
+		}
 	}
 	if req.empty() {
 		return nil, errEmptyPatch

@@ -169,6 +169,11 @@ They use the same exit codes as the client commands:
 
 `serve` and `import` create the database when it is missing.
 
+`trackd token add <name> [--role agent|admin|read-only]` mints a token and
+prints it once; `agent` is the default. What each role may do is tabled in
+[API.md](API.md#roles): a `read-only` token reads everything and every write
+it tries exits 4.
+
 ### Export and import
 
 ```sh

@@ -13,7 +13,15 @@ import (
 	"time"
 )
 
-var tokenRoles = map[string]bool{"admin": true, "agent": true}
+// The token roles. What each may do is the server's rule table; the store
+// only records which one a token holds.
+const (
+	RoleAdmin    = "admin"
+	RoleAgent    = "agent"
+	RoleReadOnly = "read-only"
+)
+
+var tokenRoles = map[string]bool{RoleAdmin: true, RoleAgent: true, RoleReadOnly: true}
 
 // CreateToken mints a new API token and returns its plaintext, which is shown
 // exactly once; only the SHA-256 hash is stored.
@@ -23,7 +31,7 @@ func (s *Store) CreateToken(name, role string) (string, error) {
 		return "", errors.New("token name is required")
 	}
 	if !tokenRoles[role] {
-		return "", fmt.Errorf("unknown token role %q", role)
+		return "", fmt.Errorf("unknown token role %q, want %s, %s or %s", role, RoleAgent, RoleAdmin, RoleReadOnly)
 	}
 	raw := make([]byte, 20)
 	if _, err := rand.Read(raw); err != nil {

@@ -4,6 +4,42 @@ Everything lives under `/api/v1` with bearer auth (`Authorization: Bearer td_...
 
 Every write body takes an optional `actor`, the name recorded on the audit event (and on a comment, or as a new view's owner); left out, it is the token's name. With the `actor_from_token` setting on, an `agent` token may only name itself: an `actor` naming anyone else is a 403 `forbidden` and nothing is written, on these routes and on the MCP tools alike. An `admin` token may name anyone either way. In a batch update the refusal is that item's result, as for any other per-item error.
 
+## Roles
+
+Every token has one role: `agent` (the default), `admin` or `read-only`, set by
+`trackd token add <name> --role ...`.
+
+| What a token may do | `read-only` | `agent` | `admin` |
+|---|---|---|---|
+| Read: every `GET`, the MCP read tools, the web board's pages | yes | yes | yes |
+| Change: create and update issues, projects, milestones, labels and views; append to a description, comment, link and unlink issues; archive and unarchive; the board's forms | no | yes | yes |
+| Replace or clear a description that is already written | no | no | yes |
+
+Under `/api/v1` every `GET` is a read and every `POST` and `PATCH` is a
+change, so a `read-only` token gets 403 `forbidden` from each of them: issue
+create, update, batch update, append, comment, comment edit and relations;
+project, milestone, label and view create and update. The check runs before
+the request body is read, so a refused request writes nothing and records no
+event. `GET /healthz` needs no token.
+
+Replacing or clearing a description is the one change an `agent` token is
+refused: `replace_description` on `PATCH /api/v1/issues/{key}`, on a batch item
+(where the 403 is that item's result) and on MCP `save_issue`.
+
+Over MCP the tool list is the role's own. A `read-only` token is offered
+`list_issues`, `get_issue`, `list_projects`, `list_milestones`, `list_labels`,
+`list_statuses`, `list_views` and `list_activity`; the six tools that change
+something are not listed for it and cannot be called. On the web board a
+`read-only` token signs in and reads every page, with no form on any of them,
+and every form post is a 403.
+
+Three more rules go by who owns the thing, and an `admin` token passes each:
+`PATCH /api/v1/comments/{id}` needs the token that wrote the comment,
+`PATCH /api/v1/views/{name}` needs the view's owner (a private view is a 404
+to anyone else, and its events are left out of their feed), and with the
+`actor_from_token` setting on, an `actor` other than the token's own name needs
+`admin`.
+
 ## Endpoints
 
 Issues: `GET/POST /api/v1/issues`, `PATCH /api/v1/issues` (a batch of
@@ -158,7 +194,7 @@ with and the exit code the CLI turns it into.
 |---|---|---|---|
 | `validation` | 400 | 2 | The request itself is malformed: an unknown JSON field or query parameter, a body that is not JSON, a value out of range, a comment body or issue description over 256 KiB, a patch with nothing in it, an unknown enum value such as a relation type or a project status |
 | `unauthorized` | 401 | 4 | No bearer token, or one that is unknown or revoked |
-| `forbidden` | 403 | 4 | A real write this token may not make: replacing or clearing a description needs an `admin` token, changing a view needs its owner or an `admin` token, editing a comment needs the token that wrote it (the one whose name is the comment's `actor`) or an `admin` token, and with `actor_from_token` on, naming an `actor` other than the token's own needs an `admin` token |
+| `forbidden` | 403 | 4 | A real write this token may not make (the table under [Roles](#roles)): any change by a `read-only` token, replacing or clearing a description needs an `admin` token, changing a view needs its owner or an `admin` token, editing a comment needs the token that wrote it (the one whose name is the comment's `actor`) or an `admin` token, and with `actor_from_token` on, naming an `actor` other than the token's own needs an `admin` token |
 | `not_found` | 404 | 3 | The issue, project, milestone, comment or view does not exist, or a view is private to another token or archived |
 | `conflict` | 409 | 5 | A uniqueness or exclusivity rule: a project name or slug already taken, a milestone name already used in its project, a view name already in use, two labels from one exclusive group, a comment `idempotency_key` already used on another issue |
 | `version_conflict` | 409 | 5 | `expected_version` did not match, so another writer got there first |
@@ -193,7 +229,8 @@ read this number as what it is: the health of the scheduler.
 
 ## MCP
 
-Streamable HTTP at `/mcp`, same bearer auth. Fourteen tools: `list_issues`,
+Streamable HTTP at `/mcp`, same bearer auth. A `read-only` token is offered
+the eight read tools only ([Roles](#roles)). Fourteen tools: `list_issues`,
 `get_issue` (returns the issue with comments and relations), `save_issue`,
 `add_comment`, `list_projects`, `save_project`, `list_milestones`,
 `save_milestone`, `list_labels`, `list_statuses`, `save_relation`,

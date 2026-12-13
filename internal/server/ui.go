@@ -296,8 +296,10 @@ func (s *Server) uiBoard(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	_, role := uiIdentity(r)
 	s.render(w, boardTemplate, map[string]any{
 		"Title":     "board",
+		"CanWrite":  permit(role, actWrite) == nil,
 		"Workspace": workspace,
 		"Views":     tabs,
 		"Current":   "",
@@ -358,9 +360,10 @@ func (s *Server) uiIssue(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	actor, _ := uiIdentity(r)
+	actor, role := uiIdentity(r)
 	s.render(w, issueTemplate, map[string]any{
 		"Title":     issue.Key,
+		"CanWrite":  permit(role, actWrite) == nil,
 		"Issue":     issue,
 		"Project":   project,
 		"Comments":  comments,

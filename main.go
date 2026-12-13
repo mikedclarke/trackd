@@ -243,14 +243,14 @@ func cmdToken(args []string) error {
 	sub, rest := args[0], args[1:]
 	fs := flag.NewFlagSet("token "+sub, flag.ContinueOnError)
 	db := fs.String("db", defaultDB(), "database path")
-	role := fs.String("role", "agent", "token role: agent or admin (add only)")
+	role := fs.String("role", "agent", "token role: agent, admin or read-only (add only)")
 	if err := parseSet(fs, rest); err != nil {
 		return err
 	}
 	switch sub {
 	case "add":
 		if fs.NArg() != 1 {
-			return usagef("usage: trackd token add [--db <path>] [--role agent|admin] <name>")
+			return usagef("usage: trackd token add [--db <path>] [--role agent|admin|read-only] <name>")
 		}
 		st, err := openExisting(*db)
 		if err != nil {

@@ -79,36 +79,9 @@ func New(st *store.Store, version string) *Server {
 
 func (s *Server) Handler() http.Handler {
 	api := http.NewServeMux()
-	api.HandleFunc("GET /api/v1/issues", s.handleListIssues)
-	api.HandleFunc("POST /api/v1/issues", s.handleCreateIssue)
-	api.HandleFunc("PATCH /api/v1/issues", s.handleBatchPatchIssues)
-	api.HandleFunc("GET /api/v1/issues/{key}", s.handleGetIssue)
-	api.HandleFunc("PATCH /api/v1/issues/{key}", s.handlePatchIssue)
-	api.HandleFunc("POST /api/v1/issues/{key}/description", s.handleAppendDescription)
-	api.HandleFunc("GET /api/v1/issues/{key}/comments", s.handleListComments)
-	api.HandleFunc("POST /api/v1/issues/{key}/comments", s.handleAddComment)
-	api.HandleFunc("PATCH /api/v1/comments/{id}", s.handlePatchComment)
-	api.HandleFunc("GET /api/v1/issues/{key}/relations", s.handleListRelations)
-	api.HandleFunc("POST /api/v1/issues/{key}/relations", s.handleSetRelation)
-	api.HandleFunc("GET /api/v1/issues/{key}/events", s.handleListIssueEvents)
-	api.HandleFunc("GET /api/v1/events", s.handleListEvents)
-	api.HandleFunc("GET /api/v1/projects", s.handleListProjects)
-	api.HandleFunc("POST /api/v1/projects", s.handleCreateProject)
-	api.HandleFunc("GET /api/v1/projects/{slug}", s.handleGetProject)
-	api.HandleFunc("PATCH /api/v1/projects/{slug}", s.handlePatchProject)
-	api.HandleFunc("GET /api/v1/projects/{slug}/events", s.handleListProjectEvents)
-	api.HandleFunc("GET /api/v1/milestones", s.handleListMilestones)
-	api.HandleFunc("POST /api/v1/milestones", s.handleCreateMilestone)
-	api.HandleFunc("GET /api/v1/milestones/{id}", s.handleGetMilestone)
-	api.HandleFunc("PATCH /api/v1/milestones/{id}", s.handlePatchMilestone)
-	api.HandleFunc("GET /api/v1/milestones/{id}/events", s.handleListMilestoneEvents)
-	api.HandleFunc("GET /api/v1/labels", s.handleListLabels)
-	api.HandleFunc("POST /api/v1/labels", s.handleEnsureLabel)
-	api.HandleFunc("GET /api/v1/statuses", s.handleListStatuses)
-	api.HandleFunc("GET /api/v1/views", s.handleListViews)
-	api.HandleFunc("POST /api/v1/views", s.handleCreateView)
-	api.HandleFunc("GET /api/v1/views/{name}", s.handleGetView)
-	api.HandleFunc("PATCH /api/v1/views/{name}", s.handlePatchView)
+	for _, rt := range s.apiRoutes() {
+		api.HandleFunc(rt.pattern, allow(rt.action, rt.handler))
+	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.handleHealthz)
@@ -118,17 +91,18 @@ func (s *Server) Handler() http.Handler {
 		w.WriteHeader(http.StatusNoContent)
 	})
 	mux.Handle("/api/", s.auth(api))
+	// The endpoint itself is open to every role; newMCPServer decides which
+	// tools the caller's role is given.
 	mux.Handle("/mcp", s.auth(s.mcpHandler()))
 	crossSite := s.crossSiteGuard()
-	mux.HandleFunc("GET /{$}", s.uiAuth(s.uiBoard))
-	mux.HandleFunc("GET /ui/issue/{key}", s.uiAuth(s.uiIssue))
-	mux.HandleFunc("POST /ui/issue/{key}/comments", crossSite(s.uiAuth(s.uiIssueComment)))
-	mux.HandleFunc("POST /ui/issue/{key}/action", crossSite(s.uiAuth(s.uiIssueAction)))
-	mux.HandleFunc("GET /ui/views/new", s.uiAuth(s.uiViewNew))
-	mux.HandleFunc("POST /ui/views", crossSite(s.uiAuth(s.uiViewCreate)))
-	mux.HandleFunc("GET /ui/view/{name}", s.uiAuth(s.uiView))
-	mux.HandleFunc("GET /ui/view/{name}/edit", s.uiAuth(s.uiViewEdit))
-	mux.HandleFunc("POST /ui/view/{name}", crossSite(s.uiAuth(s.uiViewUpdate)))
+	for _, rt := range s.uiRoutes() {
+		page := s.uiAuth(uiAllow(rt.action, rt.handler))
+		if strings.HasPrefix(rt.pattern, "POST ") {
+			page = crossSite(page)
+		}
+		mux.HandleFunc(rt.pattern, page)
+	}
+	// Signing in and out, and the stylesheet, come before any token is known.
 	mux.HandleFunc("GET /ui/login", s.uiLoginForm)
 	mux.HandleFunc("POST /ui/login", crossSite(s.uiLoginSubmit))
 	mux.HandleFunc("GET /ui/logout", s.uiLogout)
@@ -141,6 +115,60 @@ func (s *Server) Handler() http.Handler {
 		go s.tickHealth(context.Background())
 	}
 	return logRequests(jsonMuxErrors(http.MaxBytesHandler(mux, maxRequestBody)))
+}
+
+// apiRoutes is every REST route with the action it performs. A route is
+// reachable only through this list, so none can be added without saying what
+// a role needs to use it.
+func (s *Server) apiRoutes() []route {
+	return []route{
+		{"GET /api/v1/issues", actRead, s.handleListIssues},
+		{"POST /api/v1/issues", actWrite, s.handleCreateIssue},
+		{"PATCH /api/v1/issues", actWrite, s.handleBatchPatchIssues},
+		{"GET /api/v1/issues/{key}", actRead, s.handleGetIssue},
+		{"PATCH /api/v1/issues/{key}", actWrite, s.handlePatchIssue},
+		{"POST /api/v1/issues/{key}/description", actWrite, s.handleAppendDescription},
+		{"GET /api/v1/issues/{key}/comments", actRead, s.handleListComments},
+		{"POST /api/v1/issues/{key}/comments", actWrite, s.handleAddComment},
+		{"PATCH /api/v1/comments/{id}", actWrite, s.handlePatchComment},
+		{"GET /api/v1/issues/{key}/relations", actRead, s.handleListRelations},
+		{"POST /api/v1/issues/{key}/relations", actWrite, s.handleSetRelation},
+		{"GET /api/v1/issues/{key}/events", actRead, s.handleListIssueEvents},
+		{"GET /api/v1/events", actRead, s.handleListEvents},
+		{"GET /api/v1/projects", actRead, s.handleListProjects},
+		{"POST /api/v1/projects", actWrite, s.handleCreateProject},
+		{"GET /api/v1/projects/{slug}", actRead, s.handleGetProject},
+		{"PATCH /api/v1/projects/{slug}", actWrite, s.handlePatchProject},
+		{"GET /api/v1/projects/{slug}/events", actRead, s.handleListProjectEvents},
+		{"GET /api/v1/milestones", actRead, s.handleListMilestones},
+		{"POST /api/v1/milestones", actWrite, s.handleCreateMilestone},
+		{"GET /api/v1/milestones/{id}", actRead, s.handleGetMilestone},
+		{"PATCH /api/v1/milestones/{id}", actWrite, s.handlePatchMilestone},
+		{"GET /api/v1/milestones/{id}/events", actRead, s.handleListMilestoneEvents},
+		{"GET /api/v1/labels", actRead, s.handleListLabels},
+		{"POST /api/v1/labels", actWrite, s.handleEnsureLabel},
+		{"GET /api/v1/statuses", actRead, s.handleListStatuses},
+		{"GET /api/v1/views", actRead, s.handleListViews},
+		{"POST /api/v1/views", actWrite, s.handleCreateView},
+		{"GET /api/v1/views/{name}", actRead, s.handleGetView},
+		{"PATCH /api/v1/views/{name}", actWrite, s.handlePatchView},
+	}
+}
+
+// uiRoutes is every signed-in web page and form post. The two pages that only
+// hold a form for a change are a write, like the posts they lead to.
+func (s *Server) uiRoutes() []route {
+	return []route{
+		{"GET /{$}", actRead, s.uiBoard},
+		{"GET /ui/issue/{key}", actRead, s.uiIssue},
+		{"POST /ui/issue/{key}/comments", actWrite, s.uiIssueComment},
+		{"POST /ui/issue/{key}/action", actWrite, s.uiIssueAction},
+		{"GET /ui/views/new", actWrite, s.uiViewNew},
+		{"POST /ui/views", actWrite, s.uiViewCreate},
+		{"GET /ui/view/{name}", actRead, s.uiView},
+		{"GET /ui/view/{name}/edit", actWrite, s.uiViewEdit},
+		{"POST /ui/view/{name}", actWrite, s.uiViewUpdate},
+	}
 }
 
 // maxRequestBody caps every request body, REST, MCP and web form alike, so no
@@ -187,10 +215,6 @@ func writeAuthError(w http.ResponseWriter, msg string) {
 	w.Header().Set("WWW-Authenticate", "Bearer")
 	writeError(w, http.StatusUnauthorized, codeUnauthorized, msg)
 }
-
-// roleAdmin is the token role the store records for a privileged identity;
-// every other token is an agent.
-const roleAdmin = "admin"
 
 // tokenRole is the authenticating token's role. Every route that reaches a
 // handler sits behind auth, so an absent token is not a caller with fewer
@@ -570,13 +594,6 @@ const (
 	codeForbidden          = "forbidden"
 )
 
-// errAdminOnly is the one rule this package enforces on top of the store's own:
-// replacing a description is an admin-token action. The append-only default
-// already makes an accidental overwrite impossible; this puts the deliberate
-// overwrite behind an identity a person holds, because the agent that erased a
-// runbook is not the one who notices.
-var errAdminOnly = errors.New("replacing a description needs an admin token; agents use append")
-
 // errActorNotSelf refuses a non-admin write that names another actor while the
 // operator has actor_from_token on.
 var errActorNotSelf = errors.New("naming another actor needs an admin token while actor_from_token is on; omit actor to write as this token")
@@ -600,8 +617,8 @@ func writeValidation(w http.ResponseWriter, msg string) {
 	writeError(w, http.StatusBadRequest, codeValidation, msg)
 }
 
-// classify maps a store failure, or this package's own errAdminOnly, onto its
-// HTTP status and machine code.
+// classify maps a store failure, or one of this package's own refusals, onto
+// its HTTP status and machine code.
 //
 // The two specific conflicts are tested first because both also satisfy
 // ErrConflict. Beyond the sentinels the store reports its own validation
@@ -624,7 +641,8 @@ func classify(err error) (int, string) {
 		return http.StatusNotFound, codeNotFound
 	case errors.Is(err, store.ErrBusy):
 		return http.StatusServiceUnavailable, codeBusy
-	case errors.Is(err, errAdminOnly), errors.Is(err, errViewOwner), errors.Is(err, errActorNotSelf), errors.Is(err, errCommentAuthor):
+	case errors.Is(err, errAdminOnly), errors.Is(err, errReadOnly), errors.Is(err, errNoRole),
+		errors.Is(err, errViewOwner), errors.Is(err, errActorNotSelf), errors.Is(err, errCommentAuthor):
 		return http.StatusForbidden, codeForbidden
 	case isInternal(err):
 		return http.StatusInternalServerError, codeInternal
