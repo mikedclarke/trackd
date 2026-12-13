@@ -148,9 +148,16 @@ always retried. One carrying `--expected-version` is sent with a key the CLI
 generates, the same on every attempt, so when the first attempt went through
 and only its reply was lost, the retry comes back as that success and not as a
 version conflict. The generated key lasts for the one command: running the
-command again is a new update. `issue update --append` sends the append as a
-request of its own with no key; use `issue append --idempotency-key` for an
-append that must be safe to repeat.
+command again is a new update. Give every write its own `--idempotency-key`:
+a key names one write, so a second, different append sent under a key you
+already used on that issue is taken for a repeat and skipped, and a key
+another token has used is refused (exit 5).
+
+`issue update --append` sends the append as a request of its own, with no
+key, before the rest of the update. Use `issue append --idempotency-key` for
+an append that must be safe to repeat, and do not pair `--append` with
+`--expected-version`: the append moves the version, so the update that follows
+it is refused as a conflict, with the appended text already saved.
 
 ## Server commands
 

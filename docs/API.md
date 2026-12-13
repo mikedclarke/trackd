@@ -157,10 +157,14 @@ with the issue or comment as it stands now, which may include later changes by
 others. The repeat is recognised before `expected_version` is checked, so an
 update that succeeded and is sent again is not a `version_conflict` against
 its own write. As with a create, the key names the write and not the request
-text. A key already used on another issue, another comment or another kind of
-write is a 409 `conflict`. An update that changed nothing recorded no event,
-so it did not use its key up. These keys are separate from the create and
-comment keys: the same string may name one create and one later write.
+text, so use a fresh key for every write: a later, different write sent under
+a key the same writer already used on that issue or comment is taken for a
+repeat and skipped. A repeat counts only from the same writer, the name the
+first write was recorded under. The same key from any other writer, or on
+another issue, another comment or another kind of write, is a 409 `conflict`
+and writes nothing. An update that changed nothing recorded no event, so it
+did not use its key up. These keys are separate from the create and comment
+keys: the same string may name one create and one later write.
 
 `PATCH /api/v1/issues` applies several issue updates in one request:
 `{"updates": [{"key": "ACME-1", "status": "Done"}, {"key": "ACME-2",
@@ -196,7 +200,7 @@ with and the exit code the CLI turns it into.
 | `unauthorized` | 401 | 4 | No bearer token, or one that is unknown or revoked |
 | `forbidden` | 403 | 4 | A real write this token may not make (the table under [Roles](#roles)): any change by a `read-only` token, replacing or clearing a description needs an `admin` token, changing a view needs its owner or an `admin` token, editing a comment needs the token that wrote it (the one whose name is the comment's `actor`) or an `admin` token, and with `actor_from_token` on, naming an `actor` other than the token's own needs an `admin` token |
 | `not_found` | 404 | 3 | The issue, project, milestone, comment or view does not exist, or a view is private to another token or archived |
-| `conflict` | 409 | 5 | A uniqueness or exclusivity rule: a project name or slug already taken, a milestone name already used in its project, a view name already in use, two labels from one exclusive group, a comment `idempotency_key` already used on another issue |
+| `conflict` | 409 | 5 | A uniqueness or exclusivity rule: a project name or slug already taken, a milestone name already used in its project, a view name already in use, two labels from one exclusive group, a comment `idempotency_key` already used on another issue, an append, update or comment-edit `idempotency_key` already used on another write or by another writer |
 | `version_conflict` | 409 | 5 | `expected_version` did not match, so another writer got there first |
 | `description_replace` | 409 | 5 | The update would overwrite a non-empty description and did not carry `replace_description` |
 | `invalid_ref` | 422 | 2 | A value that has to resolve or has a fixed shape does not: a status, project, milestone, parent or label that names nothing; a priority outside 0-4; a title or name that is empty or over 500 characters; a label `color` that is not `#rgb` or `#rrggbb`; a view with an empty filter, a bad `updated_within` window, or a quick action that changes nothing |

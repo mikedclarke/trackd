@@ -63,6 +63,17 @@ func TestAppendTakesAnIdempotencyKey(t *testing.T) {
 	// Answering another issue's append would report a write that never happened.
 	e.expectError("POST", "/api/v1/issues/TSK-2/description", body, http.StatusConflict, codeConflict)
 
+	// So would answering another token that happens to pick the same key: its
+	// text was never written, so it is told so and not handed a success.
+	e.withToken(e.adminToken(), func() {
+		e.expectError("POST", "/api/v1/issues/TSK-1/description", map[string]any{
+			"append": "the owner's own note", "idempotency_key": "append-1",
+		}, http.StatusConflict, codeConflict)
+	})
+	if got, _ := e.store.GetIssue("TSK-1"); got.Description != "handoff notes" {
+		t.Errorf("description after another token reused the key = %q", got.Description)
+	}
+
 	// Without a key an append still adds each time it is sent.
 	unkeyed := map[string]any{"append": "again"}
 	e.expect("POST", "/api/v1/issues/TSK-1/description", unkeyed, http.StatusOK, nil)

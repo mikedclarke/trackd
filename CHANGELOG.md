@@ -7,13 +7,18 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-Schema 7: the first start of this build migrates the database (one new column
-on the audit events, and the tokens table rebuilt to allow a third role),
-after the usual automatic snapshot. An older binary
-refuses a migrated database. The CLI of this build needs a server of this
-build for `issue append --idempotency-key`, `comment edit --idempotency-key`
-and `issue update --expected-version`: an older server refuses the
-`idempotency_key` field as unknown (400).
+## [0.9.0] - 2026-12-13
+
+Retry safety for appends, comment edits and guarded updates, and a read-only
+role. Upgrading changes the database once: the first start migrates it to schema 7 (one new column on the audit
+events, and the tokens table rebuilt to allow a third role) after the usual
+automatic snapshot, and an older binary then refuses the file, so going back
+means restoring that snapshot. Upgrade the server before or together with the
+CLI: an older server refuses the `idempotency_key` field this CLI sends with
+`issue update --expected-version`, `issue append --idempotency-key` and
+`comment edit --idempotency-key` as unknown (400). One request that 0.8.0
+accepted is now refused: MCP `save_issue` with both `append_description` and
+`description`.
 
 ### Added
 
@@ -32,8 +37,9 @@ and `issue update --expected-version`: an older server refuses the
   CLI (`issue append --idempotency-key`, `comment edit --idempotency-key`) and
   over MCP (`save_issue` with mode `update`). A repeat carrying the key writes
   nothing and returns the issue or comment as it stands. The key is kept on
-  the audit event, so it survives an export and import. A key already used on
-  another write is a 409 `conflict`.
+  the audit event, so it survives an export and import. A repeat counts only
+  from the same writer: a key already used on another write, or by another
+  writer, is a 409 `conflict`, never a silent skip.
 
 ### Fixed
 

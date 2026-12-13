@@ -100,7 +100,9 @@ trackd issue show TSK-1
 ```
 
 Mint a token per agent (`trackd token add builder`) and drop the `--actor`:
-writes are attributed to the token that made them.
+writes are attributed to the token that made them. For a dashboard or a shared
+screen, mint one with `--role read-only`: it sees everything and can change
+nothing.
 
 Open the same URL in a browser for the web board. Sign in with a token and the
 browser stays signed in until you sign out. Filter by project, label and

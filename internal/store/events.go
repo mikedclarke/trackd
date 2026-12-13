@@ -43,27 +43,31 @@ func recordKeyedEvent(tx *sql.Tx, entity string, entityID int64, actor, action s
 }
 
 // keyedWriteDone reports whether an idempotency key has already recorded this
-// write: an event of the given action on the given issue and, for a comment
-// edit, on the given comment. A key names one write, so finding it on any
-// other is a conflict: answering as if this write had happened would report a
-// change that was never made.
-func keyedWriteDone(tx *sql.Tx, idempotencyKey, action string, issueID, commentID int64) (bool, error) {
+// write: an event of the given action by the given actor on the given issue
+// and, for a comment edit, on the given comment. A key names one write, so
+// finding it on any other is a conflict: answering as if this write had
+// happened would report a change that was never made. The actor is part of
+// the match because a repeat is the same request again, so it comes from the
+// same writer; two writers who happen to pick one key must not have the
+// second one's write dropped in silence.
+func keyedWriteDone(tx *sql.Tx, idempotencyKey, action, actor string, issueID, commentID int64) (bool, error) {
 	if idempotencyKey == "" {
 		return false, nil
 	}
-	var entity, gotAction string
+	var entity, gotAction, gotActor string
 	var entityID, subjectID int64
 	err := tx.QueryRow(
-		"SELECT entity, entity_id, action, COALESCE(json_extract(after_json, '$.id'), 0) FROM events WHERE idempotency_key = ?",
+		"SELECT entity, entity_id, action, actor, COALESCE(json_extract(after_json, '$.id'), 0) FROM events WHERE idempotency_key = ?",
 		idempotencyKey,
-	).Scan(&entity, &entityID, &gotAction, &subjectID)
+	).Scan(&entity, &entityID, &gotAction, &gotActor, &subjectID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
 	if err != nil {
 		return false, err
 	}
-	if entity != "issue" || entityID != issueID || gotAction != action || (commentID != 0 && subjectID != commentID) {
+	if entity != "issue" || entityID != issueID || gotAction != action || gotActor != actor ||
+		(commentID != 0 && subjectID != commentID) {
 		return false, fmt.Errorf("idempotency key %q was already used on another write: %w", idempotencyKey, ErrConflict)
 	}
 	return true, nil

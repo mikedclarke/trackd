@@ -153,7 +153,7 @@ func (s *Store) UpdateIssue(key string, p IssuePatch, actor string) (*Issue, err
 		}
 		// A repeat of a keyed update is answered before the version check:
 		// the version moved because of this very write.
-		done, err := keyedWriteDone(tx, p.IdempotencyKey, "issue.updated", before.ID, 0)
+		done, err := keyedWriteDone(tx, p.IdempotencyKey, "issue.updated", actor, before.ID, 0)
 		if err != nil {
 			return err
 		}
@@ -676,7 +676,7 @@ func (s *Store) UpdateComment(id int64, in CommentEdit, actor string) (*Comment,
 		if err != nil {
 			return err
 		}
-		done, err := keyedWriteDone(tx, in.IdempotencyKey, "comment.updated", issue.ID, id)
+		done, err := keyedWriteDone(tx, in.IdempotencyKey, "comment.updated", actor, issue.ID, id)
 		if err != nil {
 			return err
 		}

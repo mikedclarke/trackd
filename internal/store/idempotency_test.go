@@ -51,6 +51,12 @@ func TestAppendIdempotencyKey(t *testing.T) {
 		t.Errorf("the refused append wrote %q", got.Description)
 	}
 
+	// The same key from another writer is not a repeat. Dropping it in silence
+	// would lose that writer's text while telling them it was saved.
+	if _, err := s.AppendDescription(issue.Key, AppendInput{Text: "a different note", IdempotencyKey: "append-1"}, "engineer"); !errors.Is(err, ErrConflict) {
+		t.Errorf("key reused by another writer on the same issue = %v, want ErrConflict", err)
+	}
+
 	// A later write by someone else does not stop the repeat being recognised,
 	// and the repeat returns the issue as it stands now.
 	if _, err := s.AppendDescription(issue.Key, AppendInput{Text: "result from engineer"}, "engineer"); err != nil {
@@ -185,6 +191,12 @@ func TestUpdateCommentIdempotencyKey(t *testing.T) {
 	}
 	if got, _ := s.GetComment(two.ID); got.Body != "another" {
 		t.Errorf("the refused edit wrote %q", got.Body)
+	}
+	if _, err := s.UpdateComment(one.ID, CommentEdit{Body: "someone else's wording", IdempotencyKey: "edit-1"}, "owner"); !errors.Is(err, ErrConflict) {
+		t.Errorf("key reused by another writer on the same comment = %v, want ErrConflict", err)
+	}
+	if got, _ := s.GetComment(one.ID); got.Body != "revised" {
+		t.Errorf("the refused edit by another writer wrote %q", got.Body)
 	}
 	// An issue update cannot be answered by a comment edit's key, or the
 	// other way round.

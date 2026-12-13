@@ -37,9 +37,11 @@ The data model and the rules trackd enforces on it. The README has the short ver
   creating an issue or a comment; a second create with the same key returns the
   first record rather than making a duplicate. `issue append` and
   `comment edit` take one too: a second append with the same key adds nothing,
-  and a second edit records nothing. An update with `--expected-version` gets a
-  key from the CLI on its own, so its retry after a lost reply is recognised as
-  the update that already went through.
+  and a second edit records nothing. A key names one write, so give each write
+  a fresh one; the same key from another token is refused, never skipped. An
+  update with `--expected-version` gets a key from the CLI on its own, so its
+  retry after a lost reply is recognised as the update that already went
+  through.
 - **Assignees** are free-form names, a person or an agent. Filter by them
   everywhere (`trackd issue list --assignee pm`); routing work between humans
   and agents is the point.
