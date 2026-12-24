@@ -5,7 +5,7 @@ The client commands talk HTTP to a running server; the server commands operate o
 ## Client commands
 
 `issue list|show|get|view|create|update|append|comment|relate|events`,
-`comment list|edit`, `events`, `project list|show|create|update`,
+`comment list|add|edit`, `events`, `project list|show|create|update`,
 `milestone list|create|update`, `label list|add`,
 `view list|show|create|update|delete|restore`, `statuses`, `health` (a table
 of status, version, schema, backup age and integrity, or the raw report with
@@ -20,36 +20,59 @@ straight into the parser, or print a captured copy with `printf '%s\n'`;
 zsh's builtin `echo` turns those escapes back into raw control characters,
 which a strict parser then rejects. Flags may come
 before or after the positional key, so `trackd issue show --json TSK-1` works.
-`trackd <command> --help` (and `-h`) prints the flags and exits 0.
+`trackd <command> --help` (and `-h`) prints the flags and exits 0;
+`trackd issue --help` and `trackd comment --help` list each verb with its main
+flags. A mistyped flag or verb is answered with the one probably meant, or with
+the ones there are. Every flag is tabled under [Client flags](#client-flags).
+
+An issue key may be given as its number alone: `trackd issue show 42` reads
+`TSK-42` under the server's current `issue_prefix`. An `issue update` of several
+issues is the exception and takes full keys.
 
 `trackd comment <key> --body <text>` adds a comment, an alias for
-`trackd issue comment`, and `trackd comment list <key>` lists an issue's
-comments with their ids.
+`trackd issue comment`, as is `trackd comment add <key>`, and
+`trackd comment list <key>` lists an issue's comments with their ids.
 
-`get` and `view` are aliases for `issue show`, and `statuses list` is accepted
-as a synonym for `statuses`. `issue list` takes `--search` as an alias for `-q`,
-and `--columns <cols>` or `--tsv` for a flat listing of only the named columns
-(any of `key,status,priority,project,assignee,labels,title`) instead of the full
-table or JSON. `--priority` on `issue create` and `issue update` accepts a word
+`trackd show <key>` and `trackd get <key>` run `issue show`, and `trackd list`
+runs `issue list`. `get` and `view` are aliases for `issue show`, and
+`statuses list` is accepted as a synonym for `statuses`. `trackd --version`
+prints what `trackd version` prints. `issue list` takes `--search` as an alias
+for `-q`, and `--columns <cols>` or `--tsv` for a flat listing of only the named
+columns (any of
+`key,status,priority,project,assignee,labels,title,due,updated,parent`) instead
+of the full table or JSON. The tables cut a long title; `--tsv` prints every
+value whole, with a tab or line break inside one turned into a space.
+`--priority` on `issue create` and `issue update` accepts a word
 (`none|urgent|high|medium|low`) as well as `0-4`, and `--milestone` accepts a
 milestone id as well as a name.
+
+`issue show <key>` prints the issue, its relations and every comment.
+`--last <n>` prints only the newest `n` comments, with a line saying how many
+earlier ones were left out; under `--json` the `comments` array holds those `n`
+and `comments_total` says how many there are. `--comments` is accepted and does
+nothing, since comments are always shown.
+
+`trackd health` needs a token like every client command and exits 4 without one,
+although the `/healthz` route it reads does not. It makes one attempt. For a probe with no token, read
+the route itself, or on macOS run `trackd service status`.
 
 `issue list` shows one page (`--limit`, default 100, max 500) and says
 `more results: --offset N (or --all)` when there is another; `--tsv` says it on
 stderr so the records stay clean, and `--json` carries it as `next_offset`.
 `--all` follows the pages to the end and prints every result. Without
 `--order-by` it sorts oldest created first (not the usual most recently
-updated), so an issue updated while the pages are read is neither skipped nor
-repeated.
+updated), so an update mid-walk does not reorder the pages. An issue that leaves
+the filter mid-walk can still shift one neighbour off the page boundary.
 
 `issue update` takes several keys (`trackd issue update TSK-1 TSK-2 TSK-3
 --status Done --add-label shipped`) and sends them as one batch request. Each
 issue is updated on its own, with its own audit event; a refused one does not
 stop the others. It prints a line per key (`--json`: `{"results": [...]}`) and
 exits with the first refusal's code. An item refused as busy can be re-run on
-its own; the others are already applied. `--append` and `--expected-version`
-take one key. Every bare word must be shaped like an issue key, so an unquoted
-flag value (`--title Fix the bug`) is a usage error and nothing is sent.
+its own; the others are already applied. `--append` adds its text to each issue;
+`--expected-version` takes one key. With several keys every bare word must be a
+full issue key, never a bare number, so an unquoted flag value (`--title Fix the
+bug`, `--title Phase 2`) is a usage error and nothing is sent.
 
 `events --key <key>` (repeatable, up to 100) reads those issues' events in
 one request, oldest first; page on with `--after-id`.
@@ -97,10 +120,11 @@ any) and `--created-by <actor>`, both usable with or without `--view`.
 ## Labels and titles
 
 `trackd label add <name> [--color <hex>]` creates a label or recolors one that
-already exists. The color must be a hex color, `#rgb` or `#rrggbb` in either
-case, and leaving it out keeps whatever color the label has. An issue title
-and a project or milestone name are trimmed before they are stored and must be
-between 1 and 500 characters. Either rule broken is exit 2.
+already exists. The name is at most 100 characters, with no tab or line break.
+The color must be a hex color, `#rgb` or `#rrggbb` in either case, and leaving
+it out keeps whatever color the label has. An issue title and a project or
+milestone name are trimmed before they are stored and must be between 1 and 500
+characters. Any of these rules broken is exit 2.
 
 ## Relations
 
@@ -108,21 +132,190 @@ between 1 and 500 characters. Either rule broken is exit 2.
 links two issues, and `--remove` unlinks them. Removal is idempotent: it exits 0
 whether or not there was a relation there, and says which, so a retry after a
 dropped connection is safe. Both issue keys and the type still have to be real
-ones, so a typo is still an error.
+ones, so a typo is still an error. `--json` prints `relations` and `removed`,
+and `removed` is always there: on an add it is `false`.
+
+## Client flags
+
+Every client command also takes these three:
+
+| Flag | What it does |
+|---|---|
+| `--url` | Server address (default `$TRACKD_URL`, then `http://127.0.0.1:8484`) |
+| `--token` | API token (default `$TRACKD_TOKEN`, then the file `$TRACKD_TOKEN_FILE` names) |
+| `--json` | Machine-readable output, on failure too |
+
+`--actor <name>`, on the commands listed with it below, records the write under
+that name instead of the token's: at most 100 characters, on one line. A time is
+RFC3339 or `YYYY-MM-DD` (midnight UTC); a date is `YYYY-MM-DD`. `project show`,
+`view show`, `label list`, `comment list`, `statuses` and `health` take no flags
+of their own.
+
+### `issue list`
+
+| Flag | What it does |
+|---|---|
+| `--status` | Only this status; repeat to match any |
+| `--type` | Only this status type (`triage`, `backlog`, `unstarted`, `started`, `completed`, `canceled`); repeat to match any |
+| `--label` | Only issues carrying this label; repeat to require all |
+| `--exclude-label` | Leave out issues carrying this label (repeatable) |
+| `--priority` | Only this priority, `0-4` or a word; repeat to match any |
+| `--project` | Only this project slug |
+| `--parent` | Only children of this issue key |
+| `--assignee` | Only this assignee |
+| `--milestone` | Only this milestone, by name |
+| `--created-by` | Only issues this actor created |
+| `-q`, `--search` | Text to find in the key, title, description or comments |
+| `--updated-since` | Only issues updated at or after this time |
+| `--completed-since` | Only issues completed at or after this time |
+| `--archived` | Include archived issues |
+| `--archived-only` | Only archived issues |
+| `--view` | Start from a saved view's filter ([Views](#views)) |
+| `--order-by` | `updated` (newest first, the default), `created` (oldest first, the default with `--all`) or `priority` (urgent first, none last) |
+| `--limit` | Issues per page (default 100, or 500 with `--all`; max 500) |
+| `--offset` | Skip this many |
+| `--all` | Follow the pages to the end |
+| `--columns` | A flat table of only these columns; not with `--json` |
+| `--tsv` | Tab-separated records with no header; not with `--json` |
+
+### `issue create` and `issue update`
+
+| Flag | On | What it does |
+|---|---|---|
+| `--title` | both | The title; required on create |
+| `--description` | both | The description, `-` for stdin. On update it replaces the text, and is refused when one is already written unless `--replace-description` is given |
+| `--replace-description` | update | Allow that overwrite (admin token only) |
+| `--append` | update | Add text to the end of the description, `-` for stdin |
+| `--status` | both | The status (default Triage) |
+| `--priority` | both | `0-4` or `none`, `urgent`, `high`, `medium`, `low` |
+| `--project` | both | Project slug |
+| `--parent` | both | Parent issue key |
+| `--assignee` | both | A person or an agent; at most 100 characters, on one line |
+| `--milestone` | both | Milestone name or id within the issue's project |
+| `--due` | both | Due date |
+| `--label` | create | Label to apply (repeatable) |
+| `--labels` | update | Comma-separated labels that replace the whole set |
+| `--add-label`, `--remove-label` | update | Add or remove one label, keeping the others (repeatable) |
+| `--clear-description` | update | Empty the description (admin token only) |
+| `--clear-labels`, `--clear-project`, `--clear-parent`, `--clear-assignee`, `--clear-milestone`, `--clear-due` | update | Empty that field |
+| `--archive`, `--unarchive` | update | Archive the issue, or bring it back |
+| `--expected-version` | update | Refuse the update (exit 5) unless the issue is still at this version |
+| `--idempotency-key` | create | Your own retry key ([Exit codes and retries](#exit-codes-and-retries)) |
+| `--actor` | both | The name to record |
+
+### The other `issue` commands
+
+| Command | Flag | What it does |
+|---|---|---|
+| `show` | `--last` | Print only the newest N comments |
+| `show` | `--comments` | Accepted, does nothing |
+| `append` | `--text`, `--body` | The text to add, `-` for stdin |
+| `append` | `--text-file`, `--body-file` | Read the text from this file |
+| `append` | `--idempotency-key` | Your own retry key |
+| `append` | `--actor` | The name to record |
+| `comment` | `--body`, `--text` | The comment, `-` for stdin |
+| `comment` | `--body-file` | Read the comment from this file |
+| `comment` | `--parent` | Reply to this comment id |
+| `comment` | `--idempotency-key` | Your own retry key |
+| `comment` | `--actor` | The name to record, as the comment's author too |
+| `relate` | `--type` | `blocks`, `relates` (the default) or `duplicate` |
+| `relate` | `--remove` | Remove the relation instead of adding it |
+| `relate` | `--actor` | The name to record |
+| `events` | `--limit` | How many events, newest first (default 100, max 1000) |
+
+### `comment`
+
+`comment add <key>` and `comment <key>` take the flags of `issue comment`. These
+are `comment edit <id>`'s:
+
+| Flag | What it does |
+|---|---|
+| `--body`, `--text` | The replacement text, `-` for stdin |
+| `--body-file` | Read the replacement from this file |
+| `--idempotency-key` | Your own retry key |
+| `--actor` | The name to record on the audit trail |
+
+### `events`
+
+| Flag | What it does |
+|---|---|
+| `--key` | Only this issue's events (repeatable, up to 100) |
+| `--entity` | Only `issue`, `project`, `milestone`, `label`, `token`, `setting` or `view` events |
+| `--since` | Only events at or after this time |
+| `--after-id` | Only events after this id, the cursor from a previous run |
+| `--limit` | How many events, oldest first (default 100, max 1000) |
+
+### `project`
+
+| Flag | On | What it does |
+|---|---|---|
+| `--archived` | list | Include archived projects |
+| `--name` | create, update | The name; required on create |
+| `--slug` | create | The slug (default: made from the name); it cannot be changed later |
+| `--description` | create, update | The description, `-` for stdin. On update it replaces the text, whatever the token's role |
+| `--status` | create, update | `backlog` (the default), `planned`, `started`, `paused`, `completed` or `canceled` |
+| `--start`, `--target` | create, update | Start date and target date |
+| `--label` | create | Label to apply (repeatable) |
+| `--labels` | update | Comma-separated labels that replace the whole set |
+| `--add-label`, `--remove-label` | update | Add or remove one label, keeping the others (repeatable) |
+| `--clear-description`, `--clear-labels`, `--clear-start`, `--clear-target` | update | Empty that field |
+| `--archive`, `--unarchive` | update | Archive the project, or bring it back |
+| `--actor` | create, update | The name to record |
+
+### `milestone`
+
+| Flag | On | What it does |
+|---|---|---|
+| `--project` | list, create | The project slug: a filter on list, required on create |
+| `--archived` | list | Include archived milestones |
+| `--name` | create, update | The name; required on create |
+| `--description` | create, update | The description, `-` for stdin. On update it replaces the text, whatever the token's role |
+| `--target` | create, update | Target date |
+| `--clear-description`, `--clear-target` | update | Empty that field |
+| `--archive`, `--unarchive` | update | Archive the milestone, or bring it back |
+| `--actor` | create, update | The name to record |
+
+### `label`
+
+| Flag | On | What it does |
+|---|---|---|
+| `--color` | add | Hex color, `#rgb` or `#rrggbb` |
+
+### `view`
+
+| Flag | On | What it does |
+|---|---|---|
+| `--archived` | list | Include archived views |
+| `--status`, `--type`, `--label`, `--exclude-label`, `--priority`, `--project`, `--assignee`, `--milestone`, `--created-by`, `-q`, `--search`, `--order-by` | create, update | The filter, each as on `issue list` |
+| `--updated-within` | create, update | Only issues updated within this window, such as `48h`, `7d` or `2w` |
+| `--description` | create, update | What the view is for, `-` for stdin |
+| `--quick` | create, update | A quick action (repeatable, up to 4); on update the ones given replace the set |
+| `--private` | create, update | Show the view to its owner and admin tokens only |
+| `--shared` | update | Show it to every token |
+| `--rename` | update | The new name |
+| `--clear-statuses`, `--clear-types`, `--clear-labels`, `--clear-exclude-labels`, `--clear-priorities`, `--clear-project`, `--clear-assignee`, `--clear-milestone`, `--clear-updated-within`, `--clear-created-by`, `--clear-q`, `--clear-order-by` | update | Drop that part of the filter |
+| `--clear-description`, `--clear-quick` | update | Empty the description, or remove every quick action |
+| `--actor` | create, update, delete, restore | The name to record; on create, the view's owner |
 
 ## Empty values
 
-Two rules protect a field from an empty shell variable:
+These rules protect a field from an empty shell variable:
 
 - A bare empty string to a value flag is a usage error. Clearing is explicit:
   `--clear-description`, `--clear-labels`, `--clear-project`, `--clear-parent`,
-  `--clear-assignee`, `--clear-milestone`, `--clear-due`.
-- `--description -`, `--body -` and `--text -` read stdin, and fail when stdin is
+  `--clear-assignee`, `--clear-milestone`, `--clear-due`. `--labels` with no
+  label in it, such as the `","` that two unset variables leave, is refused the
+  same way.
+- `--description -` (on issues, projects, milestones and views), `--append -`,
+  `--body -` and `--text -` read stdin, and fail when stdin is
   empty rather than writing nothing over something. Stdin is kept byte for
   byte, trailing newline included.
 - `--text` and `--body` are interchangeable on the body-bearing commands:
   `issue append`, `issue comment` and `comment edit` all accept either name.
   Passing both at once is a usage error.
+- `--body-file <path>` on the same three commands reads the text from a file
+  (`issue append` also calls it `--text-file`). An empty file fails as empty
+  stdin does, and a file together with `--body` or `--text` is a usage error.
 
 ## Exit codes and retries
 
@@ -136,40 +329,76 @@ for failures that happen instead of a server's answer rather than in it:
 |---|---|---|
 | `usage` | 2 | A mistyped flag, an unknown command or subcommand, a missing or extra positional, an empty string where a value was wanted |
 | `unauthorized` | 4 | No token is set at all, caught locally before any request rather than after a wasted round trip |
-| `unreachable` | 6 | The server could not be reached, after the retries |
+| `unreachable` | 6 | The server could not be reached, or its reply was cut off part-way, on every attempt |
 | `degraded` | 6 | `trackd health` against a server reporting degraded health. The report is printed first; the exit code is what a monitor reads |
 
-The client gives a busy server and a refused connection three retries with
-250ms, 1s and 3s backoff, and times out a request after 10 seconds. A create,
-a comment or an append is retried only when it carries an idempotency key, so
-a repeat can never make a duplicate: `issue create`, `issue comment`,
-`issue append` and `comment edit` all take `--idempotency-key`. An update is
-always retried. One carrying `--expected-version` is sent with a key the CLI
-generates, the same on every attempt, so when the first attempt went through
-and only its reply was lost, the retry comes back as that success and not as a
-version conflict. The generated key lasts for the one command: running the
-command again is a new update. Give every write its own `--idempotency-key`:
-a key names one write, so a second, different append sent under a key you
-already used on that issue is taken for a repeat and skipped, and a key
-another token has used is refused (exit 5).
+The client retries a busy server, a refused connection and a reply that is lost
+or cut off part-way up to three times, after 250ms, 1s and 3s, and times out a
+request after 10 seconds. It repeats only what is safe to repeat:
 
-`issue update --append` sends the append as a request of its own, with no
-key, before the rest of the update. Use `issue append --idempotency-key` for
-an append that must be safe to repeat, and do not pair `--append` with
-`--expected-version`: the append moves the version, so the update that follows
-it is refused as a conflict, with the appended text already saved.
+- Every `issue create`, `issue comment`, `issue append`, `issue update` and
+  `comment edit` is sent with an idempotency key, the same on every attempt, so
+  when the first attempt went through and only its reply was lost, the retry
+  comes back as that success: no duplicate, no version conflict against its own
+  write, and no old value put back over a change somebody else made in between.
+- A project, milestone or view update is retried without a key: it sets the
+  fields it names to the values it names.
+- Creating a project, milestone or view, `label add` and `issue relate` are sent
+  once.
+
+The key is yours when you pass `--idempotency-key` (on `issue create`,
+`issue comment`, `issue append` and `comment edit`) and otherwise one the CLI
+generates, a separate one for each issue of an `issue update`. A generated key
+lasts for the one command: running the command again is a new write.
+
+Give every write its own `--idempotency-key`, because a key names one write.
+`issue create` and `issue comment` under a key you have already used say that
+nothing was created or added and exit 0, and their `--json` always carries a
+top-level `created`, `true` or `false`. A second, different append or comment
+edit under a used key is taken for a repeat and skipped too, but the command
+cannot tell, and reports it like the first. A key another writer has used is
+refused (exit 5).
+
+`issue update --append` travels in the same request as the rest of the update,
+so they land together or not at all. `--expected-version` covers the append like
+any other field: if somebody has changed the issue since you read it, the
+command exits 5 and no text is added. With several keys the text is added to
+each issue. `--append` and `--description` cannot be combined. The server has to
+be 0.10.0 or newer; an older one refuses `--append` (exit 2) and writes nothing.
 
 ## Server commands
 
 Server maintenance commands (`serve`, `token`, `setting`, `backup`, `restore`,
 `export`, `import`) operate on the database file directly. They take `--db`, or
-`$TRACKD_DB`, and fall back to `./trackd.db`.
+`$TRACKD_DB`, and fall back to `./trackd.db`. Flags go before or after the names,
+as on the client commands. A word the command does not take and a flag given an
+empty value are both usage errors, so `--db "$DB"` with `DB` unset stops with
+exit 2 instead of working on the wrong file. The value of a setting is not a
+flag and may be empty: `trackd setting set agent_label ""` turns it off.
+
+| Command | Flag | What it does |
+|---|---|---|
+| all of them | `--db` | Database path; on `restore`, the new file to write |
+| `serve` | `--addr` | Listen address (default `:8484`) |
+| `serve` | `--backup-dir` | Snapshot folder; turns the backup scheduler on |
+| `serve` | `--backup-every` | Time between snapshots (default `24h`) |
+| `serve` | `--backup-keep` | Snapshots to keep (default 14; 0 never prunes) |
+| `serve` | `--backup-timeout` | Give up on a snapshot that takes longer (default `10m`) |
+| `token add` | `--role` | `agent` (the default), `admin` or `read-only` |
+| `setting list`, `get`, `set` | `--json` | Machine-readable output |
+| `setting set` | `--actor` | The name to record on the audit trail (default `cli`) |
+| `backup` | `--to` | Snapshot folder (default `backups`) |
+| `backup` | `--keep` | Prune all but the newest N snapshots (default 0, never prune) |
+| `export` | `--out` | Write to this new file instead of stdout |
+| `import linear` | `--actor` | The name to record on imported issues (default `linear-import`) |
+| `import linear` | `--dry-run` | Check the file and report the counts, write nothing |
+| `import trackd` | `--unverified` | Accept a dump with no end record |
 
 They use the same exit codes as the client commands:
 
 | Exit | When |
 |---|---|
-| 2 | A usage mistake, an invalid setting value, or a dump with no end record imported without `--unverified` |
+| 2 | A usage mistake (an extra word and an empty flag value included), an invalid setting value, or a dump with no end record imported without `--unverified` |
 | 3 | `token add`, `token revoke` or `setting set` against a path with no database (`no database at <path>`); they never create one |
 | 5 | Another trackd holds the database (`another trackd is running on <path>`), the export or restore target already exists, another export to the same path is still running, or a `label_groups` clash |
 | 1 | Anything else, such as a file that cannot be read or a database that fails its integrity check |
