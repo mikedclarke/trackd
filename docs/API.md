@@ -2,7 +2,7 @@
 
 Everything lives under `/api/v1` with bearer auth (`Authorization: Bearer td_...`). Mint tokens with `trackd token add <name>`.
 
-Every write body takes an optional `actor`, the name recorded on the audit event (and on a comment, or as a new view's owner); left out, it is the token's name. With the `actor_from_token` setting on, an `agent` token may only name itself: an `actor` naming anyone else is a 403 `forbidden` and nothing is written, on these routes and on the MCP tools alike. An `admin` token may name anyone either way. In a batch update the refusal is that item's result, as for any other per-item error.
+Every write body takes an optional `actor`, the name recorded on the audit event (and on a comment, or as a new view's owner); left out, it is the token's name. An `actor` that is not the token's own name may be at most 100 characters and hold no control character, such as a tab or a line break; anything else is a 400 `validation`. With the `actor_from_token` setting on, an `agent` token may only name itself: an `actor` naming anyone else is a 403 `forbidden` and nothing is written, on these routes and on the MCP tools alike. An `admin` token may name anyone either way. In a batch update the refusal is that item's result, as for any other per-item error.
 
 ## Roles
 
@@ -13,7 +13,10 @@ Every token has one role: `agent` (the default), `admin` or `read-only`, set by
 |---|---|---|---|
 | Read: every `GET`, the MCP read tools, the web board's pages | yes | yes | yes |
 | Change: create and update issues, projects, milestones, labels and views; append to a description, comment, link and unlink issues; archive and unarchive; the board's forms | no | yes | yes |
-| Replace or clear a description that is already written | no | no | yes |
+| Replace or clear an issue description that is already written | no | no | yes |
+
+The last row is about issues only. Project and milestone descriptions are freely
+editable: any `agent` token may replace or clear one.
 
 Under `/api/v1` every `GET` is a read and every `POST` and `PATCH` is a
 change, so a `read-only` token gets 403 `forbidden` from each of them: issue
@@ -22,9 +25,9 @@ project, milestone, label and view create and update. The check runs before
 the request body is read, so a refused request writes nothing and records no
 event. `GET /healthz` needs no token.
 
-Replacing or clearing a description is the one change an `agent` token is
-refused: `replace_description` on `PATCH /api/v1/issues/{key}`, on a batch item
-(where the 403 is that item's result) and on MCP `save_issue`.
+Replacing or clearing an issue's description is the one change an `agent` token
+is refused: `replace_description` on `PATCH /api/v1/issues/{key}`, on a batch
+item (where the 403 is that item's result) and on MCP `save_issue`.
 
 Over MCP the tool list is the role's own. A `read-only` token is offered
 `list_issues`, `get_issue`, `list_projects`, `list_milestones`, `list_labels`,
@@ -51,9 +54,16 @@ Everything else: `GET /api/v1/events` (the global feed),
 `GET/POST /api/v1/milestones`, `GET/PATCH /api/v1/milestones/{id}`,
 per-entity event feeds under projects and milestones,
 `GET/POST /api/v1/labels`, `GET /api/v1/statuses`,
-`GET/POST /api/v1/views`, `GET/PATCH /api/v1/views/{name}`.
+`GET/POST /api/v1/views`, `GET/PATCH /api/v1/views/{name}`. The fields each
+write takes are tabled under [Request bodies](#request-bodies).
 
-`POST /api/v1/labels` creates a label or recolors an existing one. `color` is
+An issue key is matched without case, and its number alone will do: `42` is
+`TSK-42` under the current `issue_prefix`, in a path, in a body (`parent`,
+`related`, a batch item's `key`) and in the `parent` and `key` filters, over MCP
+as over REST. An unknown number fails as an unknown key does, naming the full key.
+
+`POST /api/v1/labels` creates a label or recolors an existing one. `name` is
+trimmed, and may be at most 100 characters with no control character. `color` is
 optional and must be a hex color, `#rgb` or `#rrggbb` in either case; anything
 else is a 422 `invalid_ref`, and an empty `color` leaves the label's own color
 alone. A create records a `label.created` event and a color change a
@@ -72,7 +82,8 @@ the name of a saved view whose filter sits under the explicit parameters:
 every field the request leaves empty takes the view's value, and `label` and
 `exclude_label` are added to the view's own, so a request can narrow or re-sort
 a view without editing it (`?view=Court&status=Done`, `?view=Court&label=urgent`). An
-unknown parameter is a 400. A filter value that names
+unknown parameter is a 400, here and on the project, milestone, view and event
+lists; the other reads ignore one. A filter value that names
 nothing is a 422 `invalid_ref` rather than an empty page, so a typo in a label
 or a project slug cannot read as "no work": `status`, `status_type`, `project`,
 `label`, `exclude_label`, `milestone` and `parent` all resolve before the query.
@@ -139,14 +150,20 @@ PATCH bodies change only the fields they include. `labels` replaces the set;
 `add_labels` and `remove_labels` amend it; sending both forms in one request is a
 400. `replace_description: true` permits an overwrite and requires an `admin`
 token (clearing a description is that field with `"description": ""` beside it,
-so it is the same rule); `expected_version` guards against a lost update. There
-are no DELETE endpoints by design.
+so it is the same rule); `append_description` adds to the end of a description
+that is already there, which any `agent` token may do; `expected_version` guards
+against a lost update. An update is one write: an append and the other fields
+land together or not at all, under the same `expected_version` and
+`idempotency_key`. `append_description` and `description` in one request are a
+400. There are no DELETE endpoints by design.
 
 An `idempotency_key` on an issue create or a comment makes a repeat return the
 stored issue or comment (200 rather than 201) instead of adding another: a key
 names the thing, not the request text, so a repeat whose other fields differ
-still returns what the key first stored. A comment key already used on another
-issue is a 409 `conflict`, because returning that comment would drop this one.
+still returns what the key first stored. That holds for the same writer only,
+the name the first write was recorded under. A key another writer has used is a
+409 `conflict`, and so is a comment key already used on another issue, because
+returning what is stored would drop this write.
 
 The writes that change something already there take an `idempotency_key` too:
 an append (`POST /api/v1/issues/{key}/description`), an issue update
@@ -166,6 +183,10 @@ and writes nothing. An update that changed nothing recorded no event, so it
 did not use its key up. These keys are separate from the create and comment
 keys: the same string may name one create and one later write.
 
+The CLI sends a key with every one of these writes, a generated one when the
+caller gives none, so it can repeat any of them after a lost reply. A client of
+your own should do the same: one fresh key per write, kept across its retries.
+
 `PATCH /api/v1/issues` applies several issue updates in one request:
 `{"updates": [{"key": "ACME-1", "status": "Done"}, {"key": "ACME-2",
 "add_labels": ["ready"], "expected_version": 4}, ...]}`, at most 100 items,
@@ -184,9 +205,199 @@ can hit the cap before the 100-item limit.
 `POST /api/v1/issues/{key}/relations` with `"remove": true` is idempotent: it
 answers 200 with `{"relations": [...], "removed": true}` when there was a
 relation to remove, and `"removed": false` when there was not, so a retry is
-safe. The `removed` field is on a removal only, never on an add or a listing.
+safe. The `removed` field is on a removal only, never on an add or a listing
+(the CLI's `--json` always prints one, `false` on an add).
 Idempotent is not lax: both issue keys and the relation type still have to be
 real, so a typo is a 404 or a 400 rather than a quiet `"removed": false`.
+
+## Request bodies
+
+A write body is one JSON object. A field its route does not list is a 400
+`validation`, and so is anything after the object. Dates are `YYYY-MM-DD`. In a
+`PATCH`, a field left out is left alone.
+
+### `POST /api/v1/issues`
+
+Answers 201 with the issue, or 200 for a repeat of a used `idempotency_key`.
+
+| Field | Type | What it does |
+|---|---|---|
+| `title` | string | Required |
+| `description` | string | Markdown, up to 256 KiB |
+| `status` | string | Status name (default `Triage`) |
+| `priority` | integer | 0 none (the default), 1 urgent, 2 high, 3 medium, 4 low |
+| `project` | string | Project slug |
+| `parent` | string | Parent issue key |
+| `assignee` | string | A person or an agent |
+| `milestone` | string | Milestone name or id within `project`, which it needs |
+| `due_date` | string | Due date |
+| `labels` | array of strings | Labels to apply; each must exist |
+| `idempotency_key` | string | Makes a repeat of this write safe ([Writes](#writes)) |
+| `actor` | string | The name to record, as at the top of this page |
+
+### `PATCH /api/v1/issues/{key}`
+
+Answers 200 with the issue.
+
+| Field | Type | What it does |
+|---|---|---|
+| `title` | string | The new title |
+| `description` | string | Replaces the description; needs `replace_description` when one is already written |
+| `append_description` | string | Added to the end of the description after a blank line, in the same write as the other fields; not with `description` |
+| `replace_description` | boolean | Permits that overwrite; `admin` token only |
+| `status` | string | Status name |
+| `priority` | integer | 0 to 4 |
+| `project` | string | Project slug; `""` clears it. A move clears the milestone unless the patch sets one |
+| `parent` | string | Parent issue key; `""` clears it |
+| `assignee` | string | A person or an agent; `""` clears it |
+| `milestone` | string | Milestone name or id within the issue's project; `""` clears it |
+| `due_date` | string | Due date; `""` clears it |
+| `labels` | array of strings | Replaces the whole set; `[]` empties it |
+| `add_labels`, `remove_labels` | array of strings | Amend the set; not with `labels` |
+| `expected_version` | integer | Refuses the write (409 `version_conflict`) unless the issue is still at this version |
+| `archived` | boolean | `true` archives, `false` brings it back |
+| `idempotency_key` | string | Makes a repeat of this write safe ([Writes](#writes)) |
+| `actor` | string | The name to record, as at the top of this page |
+
+### `PATCH /api/v1/issues`
+
+| Field | Type | What it does |
+|---|---|---|
+| `updates` | array of objects | 1 to 100 items, each a `key` (the issue key, required) and any fields of the table above |
+
+### `POST /api/v1/issues/{key}/description`
+
+Answers 200 with the issue.
+
+| Field | Type | What it does |
+|---|---|---|
+| `append` | string | Required; added to the end of the description after a blank line |
+| `idempotency_key` | string | Makes a repeat of this write safe ([Writes](#writes)) |
+| `actor` | string | The name to record, as at the top of this page |
+
+### `POST /api/v1/issues/{key}/comments`
+
+Answers 201 with the comment, or 200 for a repeat of a used `idempotency_key`.
+
+| Field | Type | What it does |
+|---|---|---|
+| `body` | string | Required; markdown, up to 256 KiB |
+| `parent_id` | integer | Id of the comment this one replies to, on the same issue |
+| `idempotency_key` | string | Makes a repeat of this write safe ([Writes](#writes)) |
+| `actor` | string | The name to record, as at the top of this page |
+
+### `PATCH /api/v1/comments/{id}`
+
+Answers 200 with the comment.
+
+| Field | Type | What it does |
+|---|---|---|
+| `body` | string | Required; replaces the comment, and the audit trail keeps the original |
+| `idempotency_key` | string | Makes a repeat of this write safe ([Writes](#writes)) |
+| `actor` | string | The name to record, as at the top of this page |
+
+### `POST /api/v1/issues/{key}/relations`
+
+Answers 200 with the issue's relations.
+
+| Field | Type | What it does |
+|---|---|---|
+| `related` | string | Required; key of the other issue, which cannot be the same one |
+| `type` | string | Required; `blocks`, `relates` or `duplicate` |
+| `remove` | boolean | `true` removes the relation instead of adding it |
+| `actor` | string | The name to record, as at the top of this page |
+
+### `POST /api/v1/projects`
+
+Answers 201 with the project.
+
+| Field | Type | What it does |
+|---|---|---|
+| `name` | string | Required; unique, compared without case |
+| `slug` | string | Unique; made from the name when left out, and fixed from then on |
+| `description` | string | Markdown, up to 256 KiB |
+| `status` | string | `backlog` (the default), `planned`, `started`, `paused`, `completed` or `canceled` |
+| `labels` | array of strings | Labels to apply; each must exist |
+| `start_date` | string | Start date |
+| `target_date` | string | Target date |
+| `actor` | string | The name to record, as at the top of this page |
+
+### `PATCH /api/v1/projects/{slug}`
+
+Answers 200 with the project.
+
+| Field | Type | What it does |
+|---|---|---|
+| `name` | string | The new name |
+| `description` | string | Replaces the description, for any `agent` token; `""` clears it |
+| `status` | string | One of the six above |
+| `labels` | array of strings | Replaces the whole set; `[]` empties it |
+| `add_labels`, `remove_labels` | array of strings | Amend the set; not with `labels` |
+| `start_date` | string | Start date; `""` clears it |
+| `target_date` | string | Target date; `""` clears it |
+| `archived` | boolean | `true` archives, `false` brings it back |
+| `actor` | string | The name to record, as at the top of this page |
+
+### `POST /api/v1/milestones`
+
+Answers 201 with the milestone.
+
+| Field | Type | What it does |
+|---|---|---|
+| `project` | string | Required; slug of the project it belongs to |
+| `name` | string | Required; unique among the project's unarchived milestones |
+| `description` | string | Up to 256 KiB |
+| `target_date` | string | Target date |
+| `actor` | string | The name to record, as at the top of this page |
+
+### `PATCH /api/v1/milestones/{id}`
+
+Answers 200 with the milestone.
+
+| Field | Type | What it does |
+|---|---|---|
+| `name` | string | The new name |
+| `description` | string | Replaces the description, for any `agent` token; `""` clears it |
+| `target_date` | string | Target date; `""` clears it |
+| `archived` | boolean | `true` archives and frees the name, `false` brings it back |
+| `actor` | string | The name to record, as at the top of this page |
+
+### `POST /api/v1/labels`
+
+Answers 201 with the label, whether or not it was already there.
+
+| Field | Type | What it does |
+|---|---|---|
+| `name` | string | Required |
+| `color` | string | `#rgb` or `#rrggbb`; left out, an existing label keeps its own |
+| `actor` | string | The name to record, as at the top of this page |
+
+### `POST /api/v1/views`
+
+Answers 201 with the view.
+
+| Field | Type | What it does |
+|---|---|---|
+| `name` | string | Required; up to 60 characters, without `/`, `?` or `#` |
+| `description` | string | What the view is for |
+| `filter` | object | Required; the fields listed under [Views](#views), at least one of them a filter and not only `order_by` |
+| `quick_actions` | array of objects | Up to four, as under [Views](#views) |
+| `shared` | boolean | `false` makes the view private (default `true`) |
+| `actor` | string | The name to record, and the view's owner |
+
+### `PATCH /api/v1/views/{name}`
+
+Answers 200 with the view.
+
+| Field | Type | What it does |
+|---|---|---|
+| `name` | string | The new name |
+| `description` | string | The new description; `""` clears it |
+| `filter` | object | Replaces the whole filter |
+| `quick_actions` | array of objects | Replaces the whole set; `[]` empties it |
+| `shared` | boolean | Shared with every token, or private |
+| `archived` | boolean | `true` archives, `false` restores |
+| `actor` | string | The name to record, as at the top of this page |
 
 ## Errors
 
@@ -196,14 +407,14 @@ with and the exit code the CLI turns it into.
 
 | Code | HTTP | CLI exit | When |
 |---|---|---|---|
-| `validation` | 400 | 2 | The request itself is malformed: an unknown JSON field or query parameter, a body that is not JSON, a value out of range, a comment body or issue description over 256 KiB, a patch with nothing in it, an unknown enum value such as a relation type or a project status |
-| `unauthorized` | 401 | 4 | No bearer token, or one that is unknown or revoked |
-| `forbidden` | 403 | 4 | A real write this token may not make (the table under [Roles](#roles)): any change by a `read-only` token, replacing or clearing a description needs an `admin` token, changing a view needs its owner or an `admin` token, editing a comment needs the token that wrote it (the one whose name is the comment's `actor`) or an `admin` token, and with `actor_from_token` on, naming an `actor` other than the token's own needs an `admin` token |
+| `validation` | 400 | 2 | The request itself is malformed: an unknown JSON field, an unknown query parameter on a list that checks them, a body that is not JSON or has anything after its one JSON document, a value out of range (a priority outside 0-4 on a create or an update included), a date that is not `YYYY-MM-DD`, a comment body or the description of an issue, project or milestone over 256 KiB, a label name, assignee or `actor` over 100 characters or holding a control character, a patch with nothing in it, `description` together with `append_description`, an unknown enum value such as a relation type or a project status |
+| `unauthorized` | 401 | 4 | No bearer token, or one that is unknown or revoked. A database fault while the token is checked is `busy` or `internal`, never this |
+| `forbidden` | 403 | 4 | A real write this token may not make (the table under [Roles](#roles)): any change by a `read-only` token, replacing or clearing an issue's description needs an `admin` token, changing a view needs its owner or an `admin` token, editing a comment needs the token that wrote it (the one whose name is the comment's `actor`) or an `admin` token, and with `actor_from_token` on, naming an `actor` other than the token's own needs an `admin` token |
 | `not_found` | 404 | 3 | The issue, project, milestone, comment or view does not exist, or a view is private to another token or archived |
-| `conflict` | 409 | 5 | A uniqueness or exclusivity rule: a project name or slug already taken, a milestone name already used in its project, a view name already in use, two labels from one exclusive group, a comment `idempotency_key` already used on another issue, an append, update or comment-edit `idempotency_key` already used on another write or by another writer |
+| `conflict` | 409 | 5 | A uniqueness or exclusivity rule: a project name or slug already taken, a milestone name already used in its project, a view name already in use, two labels from one exclusive group, an issue-create or comment `idempotency_key` already used by another writer, a comment one already used on another issue, an append, update or comment-edit `idempotency_key` already used on another write or by another writer |
 | `version_conflict` | 409 | 5 | `expected_version` did not match, so another writer got there first |
 | `description_replace` | 409 | 5 | The update would overwrite a non-empty description and did not carry `replace_description` |
-| `invalid_ref` | 422 | 2 | A value that has to resolve or has a fixed shape does not: a status, project, milestone, parent or label that names nothing; a priority outside 0-4; a title or name that is empty or over 500 characters; a label `color` that is not `#rgb` or `#rrggbb`; a view with an empty filter, a bad `updated_within` window, or a quick action that changes nothing |
+| `invalid_ref` | 422 | 2 | A value that has to resolve or has a fixed shape does not: a status, project, milestone, parent or label that names nothing; a priority outside 0-4 in a list filter, a view or a quick action; a title or name that is empty or over 500 characters; a label `color` that is not `#rgb` or `#rrggbb`; a view with an empty filter, a bad `updated_within` window, or a quick action that changes nothing |
 | `busy` | 503 | 6 | SQLite was busy. The response carries `Retry-After: 1` and the CLI retries on its own |
 | `internal` | 500 | 6 | A fault in trackd or the machine under it. The detail goes to the server log, never into the body |
 
@@ -212,8 +423,10 @@ both in this same shape with `not_found`.
 
 Titles and names (`title` on an issue, `name` on a project or milestone) are
 trimmed before they are stored, and are rejected as `invalid_ref` when the
-trimmed value is empty or longer than 500 characters. The limit is not
-configurable.
+trimmed value is empty or longer than 500 characters. A label name and an
+`assignee` may be at most 100 characters and hold no control character, and are
+rejected as `validation` otherwise. Neither limit is configurable, and an import
+is exempt from the 100.
 
 ## Health
 
@@ -222,7 +435,8 @@ configurable.
 "integrity": {...}}`. Status is `degraded`, and the HTTP status 503, when the
 integrity check failed, the last backup errored or is older than twice the
 configured interval, or the scheduler is off. The body carries no filesystem
-paths.
+paths: after a failed backup, `backup.error` is always `last backup failed; see
+the server log`, and the log has the reason.
 
 `backup` reports the server's own scheduled snapshots in `--backup-dir`, and
 nothing else. A copy taken by another tool, on a schedule of its own or into
@@ -233,7 +447,11 @@ read this number as what it is: the health of the scheduler.
 
 ## MCP
 
-Streamable HTTP at `/mcp`, same bearer auth. A `read-only` token is offered
+Streamable HTTP at `/mcp`, same bearer auth. It works behind a reverse proxy:
+trackd does not check the `Host` header, and the bearer token is the guard. A
+tool's failure reads `[code] message`, with the codes under [Errors](#errors);
+an `internal` one says only `internal error`, and the server log has the
+detail. A `read-only` token is offered
 the eight read tools only ([Roles](#roles)). Fourteen tools: `list_issues`,
 `get_issue` (returns the issue with comments and relations), `save_issue`,
 `add_comment`, `list_projects`, `save_project`, `list_milestones`,

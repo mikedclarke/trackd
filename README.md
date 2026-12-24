@@ -20,23 +20,25 @@ trackd starts from the opposite assumption. Agents make mistakes, so the store
 has to make the mistakes harmless.
 
 - **Nothing an agent does can destroy history.** There are no delete endpoints:
-  issues are archived or canceled, never removed. Descriptions are append-only
-  unless an admin asks for an overwrite in so many words. Every mutation records
-  an audit event with before and after state. Backups are scheduled, verified
-  with an integrity check, and taken automatically before every schema
-  migration. Full-synchronous WAL writes. Plain JSONL export with a byte-exact
-  round trip, so nothing is locked in.
+  issues are archived or canceled, never removed. Issue descriptions are
+  append-only unless an admin asks for an overwrite in so many words. Every
+  mutation records an audit event with before and after state. Backups are
+  scheduled, verified with an integrity check, and taken automatically before
+  every schema migration. Full-synchronous WAL writes. Plain JSONL export with a
+  byte-exact round trip, so nothing is locked in.
 - **Every write has a name on it.** Each agent gets its own API token, and
   every comment and audit event is attributed to it automatically. "Which agent
   did this" always has an answer, and with the `actor_from_token` setting on,
   only an admin token can put any other name on a write.
 - **Safe to retry.** Creates, comments, description appends, comment edits and
-  issue updates take an idempotency key, so a write sent twice is made once.
+  issue updates take an idempotency key, so a write sent twice is made once,
+  and the CLI sends one with each of them whether or not you name it.
   Updates take an expected version, and when the reply to one is lost the
   client's retry is answered as the write it already made, not as a conflict
   with itself. Every error carries a machine-readable code and the CLI maps
-  them to stable exit codes. Unknown JSON fields and unknown query parameters
-  are rejected, so a typo fails loudly instead of silently doing nothing.
+  them to stable exit codes. Unknown JSON fields, and unknown query parameters
+  on the list routes, are rejected, so a typo fails loudly instead of silently
+  doing nothing.
 - **One server, every agent, and you.** Not a per-repo file and not a hosted
   service: a single process on your own machine or private network that Claude
   Code, any other MCP or HTTP client, a local model and your phone all talk to,
@@ -111,15 +113,15 @@ reply, change status, priority or labels, or press a quick action.
 
 ## Concepts, briefly
 
-Issues have a stable key, a status, a 0-4 priority, labels, an optional
-project, parent, assignee, milestone and due date, relations, comments, an
-integer version and a full activity log. Descriptions are append-only. Labels
-are added and removed, not replaced, and must exist before use. Statuses have a
-type (`triage`, `backlog`, `unstarted`, `started`, `completed`, `canceled`).
-Projects carry milestones and dates. Views are saved filters with optional
-one-tap quick actions. Tokens are identities with a role, `agent`, `admin` or
-`read-only`. Settings live in the database. The full rules, with every flag and
-edge case, are in [docs/CONCEPTS.md](docs/CONCEPTS.md).
+Issues have a stable key, a status, a 0-4 priority, labels, an optional project,
+parent, assignee, milestone and due date, relations, comments, an integer
+version and a full activity log. Issue descriptions are append-only. Labels are
+added and removed, not replaced, and must exist before use. Statuses have a type
+(`triage`, `backlog`, `unstarted`, `started`, `completed`, `canceled`). Projects
+carry milestones and dates. Views are saved filters with optional one-tap quick
+actions. Tokens are identities with a role, `agent`, `admin` or `read-only`.
+Settings live in the database. The full rules, with every flag and edge case,
+are in [docs/CONCEPTS.md](docs/CONCEPTS.md).
 
 ### Roles
 
@@ -130,7 +132,10 @@ Every token has one role, set when it is minted
 |---|---|---|---|
 | Read: every `GET`, the MCP read tools, the web board's pages | yes | yes | yes |
 | Change: create and update issues, projects, milestones, labels and views; append to a description, comment, link and unlink issues; archive and unarchive; the board's forms | no | yes | yes |
-| Replace or clear a description that is already written | no | no | yes |
+| Replace or clear an issue description that is already written | no | no | yes |
+
+The last row is about issues only. Project and milestone descriptions are freely
+editable: any `agent` token may replace or clear one.
 
 A refusal is a 403 `forbidden` and the CLI exits 4; nothing is written. A
 `read-only` token is for a dashboard, a monitor or a shared screen: it signs in
@@ -152,7 +157,7 @@ Everything is under `/api/v1` with bearer auth. Issues, comments, relations, pro
 
 ### CLI
 
-`trackd issue|comment|events|project|milestone|label|view|statuses|health` talk to a running server via `--url`/`--token` or `$TRACKD_URL`/`$TRACKD_TOKEN`; `trackd serve|token|setting|backup|restore|export|import` operate on the database file. Every client command takes `--json`, exit codes are stable (0 ok, 1 unexpected, 2 usage or validation, 3 not found, 4 auth, 5 conflict, 6 server or network), and a bare empty string is never accepted as a value, so a shell variable that did not expand cannot blank a field. On the body-bearing commands (`issue append`, `issue comment`, `comment edit`) `--text` and `--body` are interchangeable. Details in [docs/CLI.md](docs/CLI.md).
+`trackd issue|comment|events|project|milestone|label|view|statuses|health` talk to a running server via `--url`/`--token` or `$TRACKD_URL`/`$TRACKD_TOKEN`; `trackd serve|token|setting|backup|restore|export|import` operate on the database file. Every client command takes `--json`, exit codes are stable (0 ok, 1 unexpected, 2 usage or validation, 3 not found, 4 auth, 5 conflict, 6 server or network), and a bare empty string is never accepted as a value, so a shell variable that did not expand cannot blank a field. On the body-bearing commands (`issue append`, `issue comment`, `comment edit`) `--text` and `--body` are interchangeable, `-` reads standard input and `--body-file` reads a file. An issue can be named by its number alone (`42` for `TSK-42`). Every flag and the details are in [docs/CLI.md](docs/CLI.md).
 
 ### MCP
 
@@ -223,17 +228,32 @@ button.
   on a clean shutdown, the write-ahead log is checkpointed and truncated, so the
   `-wal` file does not keep its high-water size.
 - `trackd backup` / `trackd restore <snapshot>` for manual operation. Restore
-  refuses to overwrite an existing database, and refuses a destination that still
-  has `-wal` or `-shm` sidecars beside it, because those hold writes the snapshot
-  does not; stop the server first, then move them aside deliberately. The copy
-  is written to `<db>.restoring` and given its name only once it is synced and
-  verified, so a restore cut short leaves nothing at the database path.
+  refuses to overwrite an existing database, and refuses a destination that
+  still has `-wal` or `-shm` sidecars beside it, because those hold writes the
+  snapshot does not; stop the server first, then move them aside deliberately.
+  It also refuses a source with a non-empty `-wal` beside it, such as a database
+  file copied by hand, because the newest writes are in that log and not in the
+  file: run `trackd backup --db <file> --to <dir>` on it and restore the
+  snapshot that makes. The copy is written to `<db>.restoring` and given its
+  name only once it is synced and verified, so a restore cut short leaves
+  nothing at the database path.
+- **After restoring an older snapshot, reset any stored event-feed cursor.**
+  Event ids carry on from the snapshot's last one, so a consumer still holding an
+  `after_id` from the newer database would silently miss every event until the
+  ids pass it.
 - `trackd export > dump.jsonl` writes the complete database as human-readable
   JSONL; `trackd import trackd dump.jsonl` loads it into a fresh file. The
   round-trip is byte-identical and enforced by tests. This is the no-lock-in
   guarantee.
 - Schema migrations snapshot the database automatically before applying, into the
-  backup directory when the server has one.
+  backup directory when the server has one and beside the database otherwise.
+  These copies (`<database>.pre-migrate-v<N>-<time>.db`) are never pruned,
+  whatever `--backup-keep` says: each stays until you remove it by hand.
+- **Upgrading.** The first start of a release that changes the schema migrates
+  the database once, and an older binary then refuses the file, so going back
+  means restoring the pre-migration copy. 0.10.0 moves the database to schema 8.
+  Upgrade the server before the command line, or both together: a newer client
+  can send a field an older server refuses.
 - The audit log (`events`) records every mutation with actor and before/after
   state, and `trackd events` reads it as one ordered feed with a cursor.
 
@@ -257,7 +277,17 @@ comments, so comments cannot be migrated this way.
 ## Running as a service
 
 trackd binds `:8484` by default. It has no TLS of its own, so run it on a private
-network (Tailscale works well) or behind a reverse proxy.
+network (Tailscale works well) or behind a reverse proxy, which the MCP endpoint
+works through too.
+
+**On a new database, run `serve` once by hand first.** The first start prints the
+admin token to stderr, and for a service that is its log file or the system
+journal, where a credential should not sit. Run it as the user the service will
+run as, store the token, stop the server with Ctrl-C, then set up the service:
+
+```sh
+(umask 077; trackd serve --db ~/trackd/trackd.db)   # umask: the database it creates is readable by you only
+```
 
 systemd (Linux):
 
@@ -265,10 +295,16 @@ systemd (Linux):
 [Service]
 ExecStart=/usr/local/bin/trackd serve --db /var/lib/trackd/trackd.db --backup-dir /var/lib/trackd/backups
 Restart=on-failure
+UMask=0077
 
 [Install]
 WantedBy=multi-user.target
 ```
+
+`UMask=0077` makes the files the service creates, such as the database and its
+snapshots, readable by their owner only; it does not change files that already
+exist. The launchd job below does the same with `Umask`, where 63 is octal 077
+written in decimal.
 
 launchd (macOS): `trackd service` writes the job, loads it and runs it for you.
 It names the job by a label you choose, from `--label` or
@@ -315,6 +351,7 @@ The plist `install` writes, if you would rather write it yourself as
   </array>
   <key>KeepAlive</key><true/>
   <key>RunAtLoad</key><true/>
+  <key>Umask</key><integer>63</integer>
   <key>StandardOutPath</key><string>/Users/you/trackd/trackd.log</string>
   <key>StandardErrorPath</key><string>/Users/you/trackd/trackd.log</string>
 </dict>
