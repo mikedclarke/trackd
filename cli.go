@@ -96,6 +96,17 @@ var (
 	issueKeyShape = regexp.MustCompile(`^([A-Za-z][A-Za-z0-9]*-)?[0-9]+$`)
 )
 
+// bareKeyFirst refuses a bare number as the key of a write unless it is the
+// first word. After a flag it may be the tail of an unquoted value ("--title
+// Phase 2") in a command whose own key was a shell variable that did not
+// expand, and reading it as a key would write to an issue nobody named.
+func bareKeyFirst(args []string, key string) error {
+	if fullKeyShape.MatchString(key) || !issueKeyShape.MatchString(key) || args[0] == key {
+		return nil
+	}
+	return usagef("%q is a bare number after a flag; put it first or give the full key, and quote a flag value that has spaces", key)
+}
+
 // oneOf returns the non-empty value of two flags that mean the same thing (a
 // primary name and an alias), or a usage error if both are set. Empty is a
 // valid result: the caller still enforces "required".
@@ -678,6 +689,9 @@ func issueUpdate(args []string) error {
 			return usagef("%q is not an issue key; quote a flag value that has spaces", k)
 		}
 	}
+	if err := bareKeyFirst(args, keys[0]); err != nil {
+		return err
+	}
 	if err := checkEmptyFlags(fs); err != nil {
 		return err
 	}
@@ -886,6 +900,9 @@ func issueAppend(args []string) error {
 	if err != nil {
 		return err
 	}
+	if err := bareKeyFirst(args, lead[0]); err != nil {
+		return err
+	}
 	raw, err := oneOf("text", *text, "body", *bodyAlias)
 	if err != nil {
 		return err
@@ -925,6 +942,9 @@ func issueComment(args []string) error {
 	actor := fs.String("actor", "", "actor recorded on the comment (default: token name)")
 	lead, err := parseArgs(fs, args, 1, "trackd issue comment <key> --body <text> [flags]")
 	if err != nil {
+		return err
+	}
+	if err := bareKeyFirst(args, lead[0]); err != nil {
 		return err
 	}
 	raw, err := oneOf("body", *bodyFlag, "text", *textAlias)

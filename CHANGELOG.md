@@ -7,19 +7,144 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-24
+
+Fixes for the places where trackd reported a success it had not had, an index
+for the lookup every read and write starts with, and a command line that takes
+what agents type. Upgrading changes the database once: the first start migrates
+it to schema 8 (three indexes) after the usual automatic snapshot, and an older
+binary then refuses the file, so going back means restoring that snapshot.
+Upgrade the server before or together with the CLI: this CLI sends
+`append_description` with `issue update --append`, a field a 0.9.0 server
+refuses as unknown (400), and an `idempotency_key` with every issue create,
+comment, comment edit, append and update, which 0.9.0 accepts. Requests that 0.9.0 accepted and this
+version refuses: an idempotency key on a create or a comment that another
+writer has already used (409 `conflict`); a label name, an assignee or a named
+`actor` over 100 characters or holding a control character; a project or
+milestone description over 256 KiB; anything after the first JSON document in a
+request body; an empty database path; and, on the server commands, an extra
+word or a flag given an empty value.
+
+### Added
+
+- An issue can be named by its number alone: `42` finds `TSK-42` under the
+  configured `issue_prefix`, wherever a key is taken, in the CLI, over REST
+  and over MCP. An unknown number is the usual not-found, naming the full key.
+  Two guards keep an unquoted flag value that ends in a number
+  (`--title Phase 2`) from being read as an issue: an `issue update` of several
+  issues takes full keys, and on `issue update`, `issue append` and
+  `issue comment` a bare number has to come before the flags.
+- `PATCH /api/v1/issues/{key}` and each item of a batch take
+  `append_description`: text added to the end of the description in the same
+  write as the other fields, under the same `expected_version` and
+  `idempotency_key`. Sent with `description` it is refused (400 `validation`).
+  `issue update --append` sends it, so the append and the other flags land
+  together or not at all, and `--append` now works with several keys.
+- `issue create --json` and `issue comment --json` carry `"created"`: `false`
+  when the idempotency key had already been used and nothing was written.
+- `--description -` reads standard input on `milestone create`,
+  `milestone update`, `view create` and `view update`. It used to store a dash.
+- `trackd show KEY`, `trackd get KEY` and `trackd list` run the `issue` command
+  of that name, `trackd comment add KEY` adds a comment, and `trackd --version`
+  prints the version.
+- `--body-file PATH` on `issue comment` and `comment edit`, and
+  `--text-file PATH` (or `--body-file`) on `issue append`, read the text from a
+  file. An empty file is refused, like empty standard input.
+- `issue show KEY --last N` prints only the newest N comments and says how many
+  earlier ones were left out; `--json` adds `comments_total`.
+- `issue list --columns` also accepts `due`, `updated` and `parent`. The
+  columns printed when none are named are unchanged.
+
 ### Changed
 
+- The first start migrates the database to schema 8: indexes for finding an
+  issue by key, for an issue's relations and for its children. Finding an issue
+  by key read the whole issue table before, on every read, comment, append and
+  update.
+- An idempotency key on an issue create or a comment belongs to the writer who
+  used it. The same key from another writer is a 409 `conflict`; before, that
+  writer got the first one's issue or comment back and their own text was
+  dropped.
+- The CLI sends an idempotency key with every issue create, comment, comment
+  edit, append and update, generating one when none is given, so each of them
+  is retried after a lost reply without being made twice.
+- A label name, an assignee, a named `actor` and the `agent_label` setting are
+  at most 100 characters and hold no line break, tab or other control
+  character (400 `validation`). A token's own name is not checked, and imports
+  are exempt. An `agent_label` already stored over the limit makes every create
+  by a non-admin token fail until it is shortened.
+- Project and milestone descriptions are capped at 256 KiB, like issue
+  descriptions.
+- A request body with anything after its first JSON document is refused (400
+  `validation`). The rest used to be ignored without a word.
+- Server commands (`serve`, `token`, `setting`, `backup`, `restore`, `export`,
+  `import`) refuse an extra word and an empty flag value with exit 2.
+  `backup --db t.db other-disk` used to ignore the last word, and
+  `import --db ""` reported success on a database that was thrown away.
+- `issue list --tsv` prints whole titles, and a tab or line break inside a
+  value becomes one space.
+- The MCP library is upgraded to v1.9.1.
 - The README says plainly that the one-writer lock does nothing on Windows: a
   second server or a writing command is not refused there, so run a single
   trackd process.
+- An unknown flag is answered with the command's name and the flag that was
+  meant, or the flags it has. An unknown `issue` verb such as `state` or
+  `search` gives the command to use, and a label that does not exist points at
+  `trackd label list`. Exit codes are unchanged.
+- `trackd issue --help` and `trackd comment --help` print one line per verb
+  with its main flags.
+- `issue show` accepts `--comments`, which changes nothing: the comments are
+  always printed.
 
 ### Fixed
 
+- `trackd restore` refuses a file that still has a write-ahead log beside it.
+  It copied only the main file, so the newest changes were left out while it
+  reported success.
+- `issue update --append` with `--expected-version` added the text without
+  checking the version.
+- `issue comment` and `issue create` under a key that was already used say
+  that nothing was written, instead of "added" or "created".
+- An issue update retried after a lost reply no longer puts its value back
+  over a change another writer made in between, unless the first attempt had
+  found nothing to change.
+- A reply cut off part-way is retried, and exits 6 when every attempt fails.
+  It was reported as an unexpected error, exit 1, although the write may have
+  been saved.
+- An empty database path is refused. SQLite took it as a temporary database,
+  so writes succeeded and were gone afterwards.
+- A database fault while checking a token is no longer answered "invalid
+  token". The API answers 503 `busy` or 500 `internal` and logs the cause, and
+  the board shows an error page and not the sign-in form.
+- Server commands take their flags before or after the names, so the
+  documented `trackd token add <name> --role read-only` works as written.
+- `--labels ","` on `issue update` and `project update` is a usage error. It
+  removed every label.
+- The MCP endpoint works behind a reverse proxy on the same machine. It used
+  to refuse any request carrying the public host name with a 403.
+- An upgrade that fails at its first step no longer leaves a full copy of the
+  database at every start.
+- An issue can no longer be related to itself by writing its key in another
+  case.
+- Issues with the same priority and creation time keep one order between
+  pages, and the `issue list --all` help no longer says that nothing can be
+  skipped.
 - `trackd service status` no longer takes any JSON answer at `/healthz` for a
   healthy trackd. An answer without trackd's own status, version and schema is
   reported as "answered N without a health report" and exits 6; before, another
   service on the port answering `{"ok":true}` passed. The fields of its
   `--json` output are now listed in docs/CLI.md.
+
+### Security
+
+- `/healthz` no longer shows the text of a failed backup, which could name a
+  folder. It says to see the server log.
+- An internal error in an MCP tool is logged and answered
+  `[internal] internal error`. It used to show the database's own message to
+  the caller and log nothing.
+- An action missing from the role table is refused to every role. No route was
+  open; this closes a trap for later changes.
+- Release binaries are built with Go 1.27.5.
 
 ## [0.9.0] - 2026-12-13
 

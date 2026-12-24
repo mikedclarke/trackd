@@ -88,9 +88,18 @@ changes from a view row or the issue page, plus creating and editing views).
   through `store.ParseTimestamp`.
 - The CLI never accepts a bare empty string as a value: clearing a field is an
   explicit `--clear-*` flag, and `-` reads stdin but fails when stdin is empty.
-- A create, a comment or an append is only retried when it carries an
-  idempotency key. An update guarded by `expected_version` is given one by the
-  client, so its retry is recognised by the server.
+- The client gives an idempotency key to every write the server accepts one
+  on (an issue create, a comment, a comment edit, an append, an issue update
+  and each item of a batch) when the caller set none, so each is retried after
+  a lost reply and the server recognises the repeat. A `POST` the server takes
+  no key on (a project, milestone, label, view or relation) is sent once.
+- An idempotency key belongs to the writer who used it: the same key from
+  another writer is a 409 `conflict`, never the first writer's row.
+- An issue key may be a bare number, which the store expands with the
+  configured `issue_prefix`. Two CLI checks keep an unquoted flag value that
+  ends in a number from being read as a key, so keep both: a multi-key
+  `issue update` takes full keys only, and on `issue update`, `issue append`
+  and `issue comment` a bare number is the key only as the first word.
 
 ## Style
 

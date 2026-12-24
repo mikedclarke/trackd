@@ -1921,6 +1921,12 @@ func TestSeveralKeysNeedTheirFullForm(t *testing.T) {
 		{"issue", "update", "41", "--title", "Phase", "2"},
 		{"issue", "update", "41", "42", "--status", "Done"},
 		{"issue", "update", "TSK-1", "42", "--status", "Done"},
+		// The key was a shell variable that did not expand, so the number left
+		// over from an unquoted value is the only word.
+		{"issue", "update", "--title", "Phase", "2"},
+		{"issue", "comment", "--body", "Phase", "2"},
+		{"comment", "add", "--body", "Phase", "2"},
+		{"issue", "append", "--text", "Step", "3"},
 	} {
 		sent := recordAPI(t, 200, map[string]any{"results": []any{}})
 		var err error

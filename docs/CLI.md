@@ -27,7 +27,8 @@ the ones there are. Every flag is tabled under [Client flags](#client-flags).
 
 An issue key may be given as its number alone: `trackd issue show 42` reads
 `TSK-42` under the server's current `issue_prefix`. An `issue update` of several
-issues is the exception and takes full keys.
+issues is the exception and takes full keys, and on `issue update`,
+`issue append` and `issue comment` a bare number has to come before the flags.
 
 `trackd comment <key> --body <text>` adds a comment, an alias for
 `trackd issue comment`, as is `trackd comment add <key>`, and
@@ -340,7 +341,9 @@ request after 10 seconds. It repeats only what is safe to repeat:
   `comment edit` is sent with an idempotency key, the same on every attempt, so
   when the first attempt went through and only its reply was lost, the retry
   comes back as that success: no duplicate, no version conflict against its own
-  write, and no old value put back over a change somebody else made in between.
+  write, and no old value put back over a change somebody else made in between
+  (unless the first attempt had found nothing to change, since a no-change
+  update does not use up its key).
 - A project, milestone or view update is retried without a key: it sets the
   fields it names to the values it names.
 - Creating a project, milestone or view, `label add` and `issue relate` are sent

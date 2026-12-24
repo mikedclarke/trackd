@@ -283,9 +283,12 @@ works through too.
 **On a new database, run `serve` once by hand first.** The first start prints the
 admin token to stderr, and for a service that is its log file or the system
 journal, where a credential should not sit. Run it as the user the service will
-run as, store the token, stop the server with Ctrl-C, then set up the service:
+run as, and on the same `--db` path the service will use
+(`/var/lib/trackd/trackd.db` in the systemd example below). Store the token,
+stop the server with Ctrl-C, then set up the service:
 
 ```sh
+mkdir -p ~/trackd
 (umask 077; trackd serve --db ~/trackd/trackd.db)   # umask: the database it creates is readable by you only
 ```
 
