@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 
 	"github.com/google/jsonschema-go/jsonschema"
@@ -23,7 +24,15 @@ func (s *Server) mcpHandler() http.Handler {
 			tokenActor, role = t.Name, t.Role
 		}
 		return s.newMCPServer(tokenActor, role)
-	}, &mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true})
+	}, &mcp.StreamableHTTPOptions{
+		Stateless:    true,
+		JSONResponse: true,
+		// The SDK refuses a public Host header on a loopback connection, which
+		// is what every request through a reverse proxy looks like. The bearer
+		// token in front of this endpoint is the guard: a page that rebinds
+		// its own host name to this address has no token to send.
+		DisableLocalhostProtection: true,
+	})
 }
 
 // Annotation values the SDK models as pointers because their spec default is
@@ -71,11 +80,17 @@ func enumSchema[In any](enums map[string][]any) *jsonschema.Schema {
 
 // mcpError prefixes the error class onto the message, so an agent reading a
 // tool failure can tell a bad reference from a conflict without parsing prose.
+// An internal failure is logged here and reported without its detail, as
+// storeErrorBody does for REST.
 func mcpError(err error) error {
 	if err == nil {
 		return nil
 	}
 	_, code := classify(err)
+	if code == codeInternal {
+		log.Printf("mcp: internal error: %v", err)
+		return fmt.Errorf("[%s] internal error", code)
+	}
 	return fmt.Errorf("[%s] %s", code, err.Error())
 }
 

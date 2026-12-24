@@ -1,12 +1,16 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -723,5 +727,85 @@ func TestMCPViews(t *testing.T) {
 	callTool(t, session, "save_view", map[string]any{"mode": "update", "name": "Waiting on me", "archived": yes}, &view)
 	if view.ArchivedAt == "" {
 		t.Errorf("archive via save_view = %+v", view)
+	}
+}
+
+// rawToolCall is one tools/call as a plain HTTP request, for the tests that
+// set a header or read the log, which the SDK's client gives no way to do.
+func rawToolCall(t *testing.T, base, token, tool string) *http.Request {
+	t.Helper()
+	body := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":%q,"arguments":{}}}`, tool)
+	req, err := http.NewRequest("POST", base+"/mcp", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	return req
+}
+
+// Behind a reverse proxy the request arrives from the loopback address with
+// the public host name on it. That is the normal deployment, not an attack.
+func TestMCPBehindAReverseProxy(t *testing.T) {
+	e := newTestEnv(t)
+	send := func(token string) (int, string) {
+		t.Helper()
+		req := rawToolCall(t, e.url, token, "list_statuses")
+		req.Host = "tracker.example.com"
+		resp, err := e.client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		body, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp.StatusCode, string(body)
+	}
+	if code, body := send(e.token); code != http.StatusOK || !strings.Contains(body, `"In Progress"`) {
+		t.Errorf("tool call under a public host = %d %s, want the statuses", code, body)
+	}
+	for _, token := range []string{"", "td_wrong"} {
+		if code, body := send(token); code != http.StatusUnauthorized {
+			t.Errorf("tool call with token %q = %d %s, want 401", token, code, body)
+		}
+	}
+}
+
+// An internal fault reaches an MCP caller as it reaches a REST one: the class
+// and nothing else, with the detail in the server log.
+func TestMCPInternalErrorIsGenericAndLogged(t *testing.T) {
+	e := newTestEnv(t)
+	handler := e.server.Handler()
+	breakTable(t, e.store, "labels")
+	var buf bytes.Buffer
+	log.SetOutput(&buf)
+	defer log.SetOutput(os.Stderr)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, rawToolCall(t, e.url, e.token, "list_labels"))
+	body := rec.Body.String()
+	if !strings.Contains(body, `"text":"[internal] internal error"`) || strings.Contains(body, "no such table") {
+		t.Errorf("tool answer = %d %s, want [internal] internal error and no detail", rec.Code, body)
+	}
+	if !strings.Contains(buf.String(), "no such table: labels") {
+		t.Errorf("the fault is not in the log:\n%s", buf.String())
+	}
+}
+
+func TestMCPExplicitActorIsChecked(t *testing.T) {
+	session, st := newMCPSession(t)
+	callTool(t, session, "save_issue", map[string]any{"mode": "create", "title": "seed"}, nil)
+	for _, actor := range []string{strings.Repeat("a", maxActorLength+1), "Alex\nSam"} {
+		msg := callErr(t, session, "add_comment", map[string]any{"key": "TSK-1", "body": "x", "actor": actor})
+		if !strings.Contains(msg, "[validation]") {
+			t.Errorf("add_comment as %.12q = %q, want [validation]", actor, msg)
+		}
+	}
+	if comments, err := st.ListComments("TSK-1"); err != nil || len(comments) != 0 {
+		t.Errorf("refused comments stored = %d, %v", len(comments), err)
 	}
 }

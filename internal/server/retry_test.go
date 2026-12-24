@@ -211,3 +211,58 @@ func TestMCPSaveIssueAppendAndPatchAreOneWrite(t *testing.T) {
 		t.Errorf("append with description = %q, want [validation]", msg)
 	}
 }
+
+// append_description on an update is part of that update: the version check,
+// the key and the other fields cover it, so it lands whole or not at all.
+func TestPatchAppendsToTheDescription(t *testing.T) {
+	e := newTestEnv(t)
+	e.expect("POST", "/api/v1/issues", map[string]any{"title": "runbook", "description": "step one"}, http.StatusCreated, nil)
+	const path = "/api/v1/issues/TSK-1"
+	check := func(when, description string, version int64) {
+		t.Helper()
+		got, err := e.store.GetIssue("TSK-1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Description != description || got.Version != version {
+			t.Fatalf("%s: description %q at version %d, want %q at %d", when, got.Description, got.Version, description, version)
+		}
+	}
+
+	// An append on its own is a whole patch.
+	e.expect("PATCH", path, map[string]any{"append_description": "step two", "expected_version": 0}, http.StatusOK, nil)
+	check("append alone", "step one\n\nstep two", 1)
+
+	e.expectError("PATCH", path, map[string]any{"append_description": "late", "expected_version": 0}, http.StatusConflict, codeVersionConflict)
+	check("stale expected_version", "step one\n\nstep two", 1)
+
+	e.expectError("PATCH", path, map[string]any{"append_description": "late", "status": "No Such Status"}, http.StatusUnprocessableEntity, codeInvalidRef)
+	check("a refused field beside it", "step one\n\nstep two", 1)
+
+	got := e.expectError("PATCH", path, map[string]any{"append_description": "x", "description": "y"}, http.StatusBadRequest, codeValidation)
+	if want := "description cannot be combined with an append: one replaces the text, the other adds to it"; got.Error != want {
+		t.Errorf("append with description = %q, want %q", got.Error, want)
+	}
+	e.expectError("PATCH", path, map[string]any{"append_description": ""}, http.StatusBadRequest, codeValidation)
+	check("refused bodies", "step one\n\nstep two", 1)
+
+	keyed := map[string]any{"append_description": "step three", "status": "Todo", "expected_version": 1, "idempotency_key": "append-1"}
+	for range 2 {
+		var issue store.Issue
+		e.expect("PATCH", path, keyed, http.StatusOK, &issue)
+		if issue.Status != "Todo" {
+			t.Errorf("status = %q, want the other field written too", issue.Status)
+		}
+	}
+	check("keyed append sent twice", "step one\n\nstep two\n\nstep three", 2)
+
+	var batch issueBatchResponse
+	e.expect("PATCH", "/api/v1/issues", map[string]any{"updates": []map[string]any{
+		{"key": "TSK-1", "append_description": "late", "expected_version": 1},
+		{"key": "TSK-1", "append_description": "step four", "expected_version": 2},
+	}}, http.StatusOK, &batch)
+	if stale, ok := batch.Results[0], batch.Results[1]; stale.OK || stale.Code != codeVersionConflict || !ok.OK {
+		t.Errorf("batch = %+v, want a version conflict and then a success", batch.Results)
+	}
+	check("batch", "step one\n\nstep two\n\nstep three\n\nstep four", 3)
+}

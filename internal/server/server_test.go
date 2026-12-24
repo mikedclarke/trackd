@@ -1442,20 +1442,29 @@ func TestBackupSkipsRecentSnapshot(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
 	go e.server.RunBackups(ctx, BackupConfig{Dir: dir, Every: time.Hour})
-	time.Sleep(200 * time.Millisecond)
-	cancel()
+
+	// The existing snapshot still dates the backup for /healthz. Skipping sets
+	// that date, and so does a finished run, so once it shows the startup
+	// decision has been taken and any new file is already in the folder.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		code, body := e.health()
+		if code == http.StatusOK && body.Backup.LastAt != "" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("health never dated the backup: %d %+v", code, body.Backup)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 	after, err := os.ReadDir(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(after) != len(before) {
 		t.Fatalf("startup snapshot not skipped: %d files before, %d after", len(before), len(after))
-	}
-	// The existing snapshot still dates the backup for /healthz.
-	code, body := e.health()
-	if code != http.StatusOK || body.Backup.LastAt == "" {
-		t.Errorf("health after skip = %d %+v", code, body.Backup)
 	}
 }
 
@@ -1664,5 +1673,199 @@ func TestRequestLogKeepsPathEscaped(t *testing.T) {
 	out := buf.String()
 	if n := strings.Count(out, "\n"); n != 1 || !strings.Contains(out, "/api/v1/issues/TSK-1%0Aforged") {
 		t.Errorf("request log wrote %d line(s), want one carrying the escaped path:\n%s", n, out)
+	}
+}
+
+// breakTable renames a table away under a running server, so the next query
+// on it fails the way a damaged database does.
+func breakTable(t *testing.T, st *store.Store, table string) {
+	t.Helper()
+	db, err := sql.Open("sqlite", "file:"+st.Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec("ALTER TABLE " + table + " RENAME TO " + table + "_gone"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A token check that could not be made is the server's fault. Calling it an
+// invalid token would tell an agent to stop, and someone to replace a token
+// that was fine.
+func TestTokenCheckFaultIsNotAnInvalidToken(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		fault func(t *testing.T, st *store.Store)
+	}{
+		{"table missing", func(t *testing.T, st *store.Store) { breakTable(t, st, "tokens") }},
+		{"database closed", func(t *testing.T, st *store.Store) {
+			if err := st.Close(); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newTestEnv(t)
+			handler := e.server.Handler()
+			tc.fault(t, e.store)
+			var buf bytes.Buffer
+			log.SetOutput(&buf)
+			defer log.SetOutput(os.Stderr)
+			for _, path := range []string{"/api/v1/statuses", "/mcp"} {
+				buf.Reset()
+				req := httptest.NewRequest("GET", path, nil)
+				req.Header.Set("Authorization", "Bearer "+e.token)
+				rec := httptest.NewRecorder()
+				handler.ServeHTTP(rec, req)
+				var body errorBody
+				if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+					t.Fatalf("%s body %q: %v", path, rec.Body, err)
+				}
+				if rec.Code != http.StatusInternalServerError || body.Code != codeInternal || body.Error != "internal error" {
+					t.Errorf("%s = %d %+v, want 500 internal", path, rec.Code, body)
+				}
+				if got := rec.Header().Get("WWW-Authenticate"); got != "" {
+					t.Errorf("%s asks for another token: WWW-Authenticate = %q", path, got)
+				}
+				if !strings.Contains(buf.String(), "internal error: ") {
+					t.Errorf("%s: the fault is not in the log:\n%s", path, buf.String())
+				}
+			}
+		})
+	}
+}
+
+// An actor named in a request is held to a name's length and to printable
+// characters, on every write that takes one.
+func TestExplicitActorIsChecked(t *testing.T) {
+	e := newTestEnv(t)
+	e.expect("POST", "/api/v1/issues", map[string]any{"title": "seed"}, http.StatusCreated, nil)
+	before := eventTotal(t, e.store)
+	refused := []struct{ name, actor, want string }{
+		{"too long", strings.Repeat("a", maxActorLength+1), "101 characters"},
+		{"line break", "Alex\nSam", "control character"},
+		{"tab", "Alex\tSam", "control character"},
+		{"escape", "Alex\x1b[2J", "control character"},
+	}
+	for _, tc := range refused {
+		for _, w := range []struct {
+			method, path string
+			body         map[string]any
+		}{
+			{"POST", "/api/v1/issues", map[string]any{"title": "x"}},
+			{"PATCH", "/api/v1/issues/TSK-1", map[string]any{"title": "x"}},
+			{"POST", "/api/v1/issues/TSK-1/comments", map[string]any{"body": "x"}},
+			{"POST", "/api/v1/labels", map[string]any{"name": "ready"}},
+			{"POST", "/api/v1/views", map[string]any{"name": "Queue", "filter": map[string]any{"statuses": []string{"Todo"}}}},
+		} {
+			w.body["actor"] = tc.actor
+			got := e.expectError(w.method, w.path, w.body, http.StatusBadRequest, codeValidation)
+			if !strings.Contains(got.Error, tc.want) {
+				t.Errorf("%s: %s %s = %q, want it to say %q", tc.name, w.method, w.path, got.Error, tc.want)
+			}
+		}
+		var batch issueBatchResponse
+		e.expect("PATCH", "/api/v1/issues", map[string]any{"updates": []map[string]any{
+			{"key": "TSK-1", "title": "x", "actor": tc.actor},
+		}}, http.StatusOK, &batch)
+		if r := batch.Results[0]; r.OK || r.Status != http.StatusBadRequest || r.Code != codeValidation {
+			t.Errorf("%s: batch item = %+v, want 400 validation", tc.name, r)
+		}
+		// An admin may name anyone, but not anything.
+		if _, err := e.server.resolveActor("owner", roleAdmin, tc.actor); err == nil {
+			t.Errorf("%s: accepted from an admin", tc.name)
+		}
+	}
+	if after := eventTotal(t, e.store); after != before {
+		t.Fatalf("refused writes recorded %d events", after-before)
+	}
+
+	// The limit counts characters, not bytes.
+	longest := strings.Repeat("é", maxActorLength)
+	var comment store.Comment
+	e.expect("POST", "/api/v1/issues/TSK-1/comments", map[string]any{"body": "x", "actor": longest}, http.StatusCreated, &comment)
+	if comment.Actor != longest {
+		t.Errorf("actor = %q, want the name as sent", comment.Actor)
+	}
+
+	// A token's own name was settled when it was made, so it always works.
+	own := strings.Repeat("t", maxActorLength+20)
+	token, err := e.store.CreateToken(own, roleAgent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.withToken(token, func() {
+		for _, body := range []map[string]any{{"body": "x"}, {"body": "x", "actor": own}} {
+			e.expect("POST", "/api/v1/issues/TSK-1/comments", body, http.StatusCreated, &comment)
+			if comment.Actor != own {
+				t.Errorf("actor = %q, want the token's own name", comment.Actor)
+			}
+		}
+	})
+}
+
+// /healthz needs no token, so a failed backup is reported without the folder
+// that the operating system's error names.
+func TestHealthzHidesTheBackupError(t *testing.T) {
+	e := newTestEnv(t)
+	file := filepath.Join(t.TempDir(), "private-folder")
+	if err := os.WriteFile(file, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	go e.server.RunBackups(ctx, BackupConfig{Dir: filepath.Join(file, "backups"), Every: time.Hour})
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		code, body := e.health()
+		if body.Backup.Error != "" {
+			if code != http.StatusServiceUnavailable || body.Backup.Error != "last backup failed; see the server log" {
+				t.Errorf("health = %d %q, want 503 and the fixed text", code, body.Backup.Error)
+			}
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the failed backup never showed: %d %+v", code, body)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// A request is one JSON document. Dropping the rest in silence would report
+// one write as done and lose another.
+func TestBodyIsOneJSONDocument(t *testing.T) {
+	e := newTestEnv(t)
+	send := func(body string) (int, errorBody) {
+		t.Helper()
+		req, err := http.NewRequest("POST", e.url+"/api/v1/issues", strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+e.token)
+		resp, err := e.client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var out errorBody
+		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+			t.Fatal(err)
+		}
+		return resp.StatusCode, out
+	}
+	for _, tail := range []string{`{"title":"two"}`, "\n{\"title\":\"two\"}", "}", " trailing", "null"} {
+		code, got := send(`{"title":"one"}` + tail)
+		if code != http.StatusBadRequest || got.Code != codeValidation ||
+			got.Error != "invalid request body: unexpected data after the JSON document" {
+			t.Errorf("body followed by %q = %d %+v, want 400 validation", tail, code, got)
+		}
+	}
+	if n, err := e.store.CountIssues(store.IssueFilter{}); err != nil || n != 0 {
+		t.Errorf("issues stored by refused requests = %d, %v; want 0", n, err)
+	}
+	if code, got := send("{\"title\":\"one\"}\r\n \t\n"); code != http.StatusCreated {
+		t.Errorf("trailing white space = %d %+v, want 201", code, got)
 	}
 }
