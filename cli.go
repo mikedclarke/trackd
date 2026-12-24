@@ -269,6 +269,17 @@ func clearFlag(fs *flag.FlagSet, name, what string) *bool {
 	return fs.Bool("clear-"+name, false, "clear the "+what)
 }
 
+// labelSet reads --labels. A value that names no label, such as the "," two
+// unset shell variables leave, is refused like an empty one: the set it would
+// replace is only ever emptied by --clear-labels.
+func labelSet(csv string) (*[]string, error) {
+	labels := splitCSV(csv)
+	if len(labels) == 0 {
+		return nil, usagef("--labels was given an empty value; use --clear-labels to clear the field")
+	}
+	return &labels, nil
+}
+
 // strp is the pointer form used by every patch type: a set field, an unset one
 // (nil), or an explicit clear (a pointer to "").
 func strp(s string) *string { return &s }
@@ -326,7 +337,7 @@ func issueList(args []string) error {
 	orderBy := fs.String("order-by", "", "sort order: updated (default; created with --all), created, priority")
 	limit := fs.Int("limit", 0, "maximum results per page (default 100, max 500)")
 	offset := fs.Int("offset", 0, "skip this many results")
-	all := fs.Bool("all", false, "follow next_offset and print every page, not just the first; sorts by created unless --order-by is given, so an issue updated mid-walk is neither skipped nor repeated")
+	all := fs.Bool("all", false, "follow next_offset and print every page, not just the first; sorts by created unless --order-by is given; an issue that leaves the filter mid-walk can shift one neighbour off the page boundary")
 	columns := fs.String("columns", "", "flat output of only these columns, comma-separated from "+strings.Join(issueColumns, ",")+" (default all); not valid with --json")
 	tsv := fs.Bool("tsv", false, "flat tab-separated output for machine reading, no padding; not valid with --json")
 	if err := parseFlags(fs, args, "trackd issue list [flags]"); err != nil {
@@ -364,7 +375,8 @@ func issueList(args []string) error {
 	if *all && q.OrderBy == "" {
 		// The default order is most recently updated first, so an update
 		// between two pages would shift every later row: one issue repeated,
-		// another never shown. Oldest created first only grows at the end.
+		// another never shown. Oldest created first shifts only when an issue
+		// leaves the filter.
 		q.OrderBy = "created"
 	}
 	switch {
@@ -507,7 +519,7 @@ func issueCreate(args []string) error {
 	if err != nil {
 		return err
 	}
-	issue, err := cl.CreateIssue(client.IssueCreate{
+	issue, created, err := cl.CreateIssue(client.IssueCreate{
 		Title: *title, Description: desc, Status: *status, Priority: prio,
 		Project: *project, Parent: *parent, Assignee: *assignee, Milestone: *milestone,
 		DueDate: *due, Labels: labels, Actor: *actor, IdempotencyKey: *idempotencyKey,
@@ -516,7 +528,14 @@ func issueCreate(args []string) error {
 		return err
 	}
 	if *common.jsonOut {
-		return printJSON(issue)
+		return printJSON(struct {
+			*store.Issue
+			Created bool `json:"created"`
+		}{issue, created})
+	}
+	if !created {
+		fmt.Printf("issue %s already exists under this key; nothing was created\n", issue.Key)
+		return nil
 	}
 	fmt.Printf("%s created (%s)\n", issue.Key, issue.Status)
 	return nil
@@ -593,6 +612,13 @@ func issueUpdate(args []string) error {
 		patch.Description = strp("")
 		patch.ReplaceDescription = true
 	}
+	if set["append"] {
+		text, err := readValue("append", *appendText)
+		if err != nil {
+			return err
+		}
+		patch.AppendDescription = strp(text)
+	}
 	if set["status"] {
 		patch.Status = strp(*status)
 	}
@@ -632,8 +658,9 @@ func issueUpdate(args []string) error {
 		return usagef("--labels and --clear-labels do the same job; pick one")
 	}
 	if set["labels"] {
-		replacement := splitCSV(*labelsCSV)
-		patch.Labels = &replacement
+		if patch.Labels, err = labelSet(*labelsCSV); err != nil {
+			return err
+		}
 	}
 	if *clearLabels {
 		empty := []string{}
@@ -659,22 +686,7 @@ func issueUpdate(args []string) error {
 		return updateMany(c, keys, patch, set, *common.jsonOut)
 	}
 
-	// An append is its own request: the server refuses to overwrite a written
-	// description, so appending and patching cannot share one call.
-	if set["append"] {
-		text, err := readValue("append", *appendText)
-		if err != nil {
-			return err
-		}
-		issue, err := c.AppendDescription(key, client.DescriptionAppend{Text: text, Actor: *actor})
-		if err != nil {
-			return err
-		}
-		if isEmptyPatch(patch) {
-			return reportIssue(issue, *common.jsonOut, "updated")
-		}
-	}
-	if isEmptyPatch(patch) && !set["append"] {
+	if isEmptyPatch(patch) {
 		return usagef("nothing to update: give at least one field flag")
 	}
 	issue, err := c.UpdateIssue(key, patch)
@@ -698,8 +710,6 @@ func issueUpdate(args []string) error {
 // refusal does not stop the rest, so the report has a line per key.
 func updateMany(c *client.Client, keys []string, patch client.IssuePatch, set map[string]bool, jsonOut bool) error {
 	switch {
-	case set["append"]:
-		return usagef("--append takes one key; append to each issue with its own command")
 	case set["expected-version"]:
 		return usagef("--expected-version names one issue's version; it takes one key")
 	case isEmptyPatch(patch):
@@ -755,7 +765,7 @@ func (e *batchError) Unwrap() error { return e.first }
 // isEmptyPatch reports whether a patch would send no field at all, which is a
 // mistyped command rather than a request worth making.
 func isEmptyPatch(p client.IssuePatch) bool {
-	return p.Title == nil && p.Description == nil && p.Status == nil && p.Priority == nil &&
+	return p.Title == nil && p.Description == nil && p.AppendDescription == nil && p.Status == nil && p.Priority == nil &&
 		p.Project == nil && p.Parent == nil && p.Assignee == nil && p.Milestone == nil &&
 		p.DueDate == nil && p.Labels == nil && len(p.AddLabels) == 0 && len(p.RemoveLabels) == 0 &&
 		p.Archived == nil
@@ -831,14 +841,21 @@ func issueComment(args []string) error {
 	if err != nil {
 		return err
 	}
-	comment, err := cl.AddComment(lead[0], client.CommentCreate{
+	comment, created, err := cl.AddComment(lead[0], client.CommentCreate{
 		Body: text, ParentID: *parent, Actor: *actor, IdempotencyKey: *idempotencyKey,
 	})
 	if err != nil {
 		return err
 	}
 	if *common.jsonOut {
-		return printJSON(comment)
+		return printJSON(struct {
+			*store.Comment
+			Created bool `json:"created"`
+		}{comment, created})
+	}
+	if !created {
+		fmt.Printf("comment %d already exists under this key on %s; nothing was added\n", comment.ID, comment.IssueKey)
+		return nil
 	}
 	fmt.Printf("comment %d added to %s as %s\n", comment.ID, comment.IssueKey, orDash(comment.Actor))
 	return nil
@@ -1234,8 +1251,9 @@ func projectUpdate(args []string) error {
 		return usagef("--labels and --clear-labels do the same job; pick one")
 	}
 	if set["labels"] {
-		replacement := splitCSV(*labelsCSV)
-		patch.Labels = &replacement
+		if patch.Labels, err = labelSet(*labelsCSV); err != nil {
+			return err
+		}
 	}
 	if *clearLabels {
 		empty := []string{}
@@ -1357,10 +1375,14 @@ func cmdMilestone(args []string) error {
 		common := addCommon(fs)
 		project := fs.String("project", "", "project slug (required)")
 		name := fs.String("name", "", "milestone name (required)")
-		description := fs.String("description", "", "milestone description")
+		description := fs.String("description", "", "milestone description; use - to read stdin")
 		target := fs.String("target", "", "target date (YYYY-MM-DD)")
 		actor := fs.String("actor", "", "actor recorded on the audit trail (default: token name)")
 		if err := parseFlags(fs, rest, "trackd milestone create --project <slug> --name <name> [flags]"); err != nil {
+			return err
+		}
+		desc, err := readValue("description", *description)
+		if err != nil {
 			return err
 		}
 		cl, err := common.client()
@@ -1368,7 +1390,7 @@ func cmdMilestone(args []string) error {
 			return err
 		}
 		milestone, err := cl.CreateMilestone(client.MilestoneCreate{
-			Project: *project, Name: *name, Description: *description, TargetDate: *target, Actor: *actor,
+			Project: *project, Name: *name, Description: desc, TargetDate: *target, Actor: *actor,
 		})
 		if err != nil {
 			return err
@@ -1382,7 +1404,7 @@ func cmdMilestone(args []string) error {
 		fs := flag.NewFlagSet("milestone update", flag.ContinueOnError)
 		common := addCommon(fs)
 		name := fs.String("name", "", "new name")
-		description := fs.String("description", "", "new description")
+		description := fs.String("description", "", "new description; use - to read stdin")
 		target := fs.String("target", "", "target date (YYYY-MM-DD)")
 		clearDescription := clearFlag(fs, "description", "description")
 		clearTarget := clearFlag(fs, "target", "target date")
@@ -1412,7 +1434,13 @@ func cmdMilestone(args []string) error {
 			}
 			switch {
 			case set[f.name]:
-				*f.dst = strp(*f.value)
+				value := *f.value
+				if f.name == "description" {
+					if value, err = readValue("description", value); err != nil {
+						return err
+					}
+				}
+				*f.dst = strp(value)
 			case *f.clear:
 				*f.dst = strp("")
 			}
@@ -1731,19 +1759,29 @@ func issueColumnValue(i store.Issue, col string) string {
 	case "labels":
 		return orDash(strings.Join(i.Labels, ","))
 	case "title":
-		return truncate(i.Title, 70)
+		return i.Title
 	}
 	return ""
 }
 
+// tsvCell puts a value on one line, so nothing inside it reads as another
+// column or another record.
+var tsvCell = strings.NewReplacer("\r\n", " ", "\t", " ", "\n", " ", "\r", " ")
+
 // printIssuesFlat is the lightweight queue read: only the selected columns. With
-// tsv it emits raw tab-separated records (no header, no padding, no footer) for
-// machine reading; otherwise it is a narrower aligned table with a header.
+// tsv it emits tab-separated records (no header, no padding, no footer) of whole
+// values for machine reading; otherwise it is a narrower aligned table with a
+// header and long titles cut.
 func printIssuesFlat(issues []store.Issue, cols []string, tsv bool, next *int) error {
 	row := func(i store.Issue) string {
 		cells := make([]string, len(cols))
 		for c, col := range cols {
 			cells[c] = issueColumnValue(i, col)
+			if tsv {
+				cells[c] = tsvCell.Replace(cells[c])
+			} else if col == "title" {
+				cells[c] = truncate(cells[c], 70)
+			}
 		}
 		return strings.Join(cells, "\t")
 	}

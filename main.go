@@ -174,7 +174,7 @@ func cmdServe(args []string) error {
 	backupEvery := fs.Duration("backup-every", 24*time.Hour, "interval between scheduled backups")
 	backupKeep := fs.Int("backup-keep", 14, "scheduled backups to retain (0 = never prune)")
 	backupTimeout := fs.Duration("backup-timeout", 10*time.Minute, "abandon a backup run that exceeds this")
-	if err := parseSet(fs, args); err != nil {
+	if err := parseFlags(fs, args, "trackd serve [flags]"); err != nil {
 		return err
 	}
 	// The pre-migration snapshot belongs with the other backups when there is
@@ -244,12 +244,16 @@ func cmdToken(args []string) error {
 	fs := flag.NewFlagSet("token "+sub, flag.ContinueOnError)
 	db := fs.String("db", defaultDB(), "database path")
 	role := fs.String("role", "agent", "token role: agent, admin or read-only (add only)")
-	if err := parseSet(fs, rest); err != nil {
+	names, err := collectArgs(fs, rest)
+	if err != nil {
+		return err
+	}
+	if err := checkEmptyFlags(fs); err != nil {
 		return err
 	}
 	switch sub {
 	case "add":
-		if fs.NArg() != 1 {
+		if len(names) != 1 {
 			return usagef("usage: trackd token add [--db <path>] [--role agent|admin|read-only] <name>")
 		}
 		st, err := openExisting(*db)
@@ -257,13 +261,16 @@ func cmdToken(args []string) error {
 			return err
 		}
 		defer st.Close()
-		plaintext, err := st.CreateToken(fs.Arg(0), *role)
+		plaintext, err := st.CreateToken(names[0], *role)
 		if err != nil {
 			return err
 		}
 		fmt.Println(plaintext)
 		return nil
 	case "list":
+		if len(names) != 0 {
+			return usagef("usage: trackd token list [--db <path>]")
+		}
 		// Read-only: listing tokens while the server runs is safe and common.
 		st, err := store.OpenReadOnly(*db)
 		if err != nil {
@@ -281,7 +288,7 @@ func cmdToken(args []string) error {
 		}
 		return w.Flush()
 	case "revoke":
-		if fs.NArg() != 1 {
+		if len(names) != 1 {
 			return usagef("usage: trackd token revoke [--db <path>] <name>")
 		}
 		st, err := openExisting(*db)
@@ -289,10 +296,10 @@ func cmdToken(args []string) error {
 			return err
 		}
 		defer st.Close()
-		if err := st.RevokeToken(fs.Arg(0)); err != nil {
+		if err := st.RevokeToken(names[0]); err != nil {
 			return err
 		}
-		fmt.Println("revoked", fs.Arg(0))
+		fmt.Println("revoked", names[0])
 		return nil
 	default:
 		return usagef("unknown token subcommand %q", sub)
@@ -304,7 +311,7 @@ func cmdBackup(args []string) error {
 	db := fs.String("db", defaultDB(), "database path")
 	to := fs.String("to", "backups", "snapshot directory")
 	keep := fs.Int("keep", 0, "prune all but the newest N snapshots (0 = never prune)")
-	if err := parseSet(fs, args); err != nil {
+	if err := parseFlags(fs, args, "trackd backup [flags]"); err != nil {
 		return err
 	}
 	// Read-only: a snapshot of a database a server is serving is the normal
@@ -334,12 +341,11 @@ func cmdBackup(args []string) error {
 func cmdRestore(args []string) error {
 	fs := flag.NewFlagSet("restore", flag.ContinueOnError)
 	db := fs.String("db", defaultDB(), "destination database path (must not exist)")
-	if err := parseSet(fs, args); err != nil {
+	names, err := parseArgs(fs, args, 1, "trackd restore [--db <path>] <snapshot.db>")
+	if err != nil {
 		return err
 	}
-	if fs.NArg() != 1 {
-		return usagef("usage: trackd restore [--db <path>] <snapshot.db>")
-	}
+	snapshot := names[0]
 	// A live server holds the lock on <db>.lock, which stays where it is when
 	// the database file is moved aside, so the lock is taken whether or not
 	// the file exists and held until the restore is done.
@@ -348,10 +354,10 @@ func cmdRestore(args []string) error {
 		return openError(*db, err)
 	}
 	defer release()
-	if err := store.Restore(fs.Arg(0), *db); err != nil {
+	if err := store.Restore(snapshot, *db); err != nil {
 		return err
 	}
-	fmt.Println("restored", fs.Arg(0), "to", *db)
+	fmt.Println("restored", snapshot, "to", *db)
 	return nil
 }
 
@@ -359,7 +365,7 @@ func cmdExport(args []string) error {
 	fs := flag.NewFlagSet("export", flag.ContinueOnError)
 	db := fs.String("db", defaultDB(), "database path")
 	out := fs.String("out", "", "output file (default stdout)")
-	if err := parseSet(fs, args); err != nil {
+	if err := parseFlags(fs, args, "trackd export [flags]"); err != nil {
 		return err
 	}
 	// Read-only: exporting a database a server is serving is the normal case.
@@ -471,13 +477,11 @@ func cmdImport(args []string) error {
 	actor := fs.String("actor", "linear-import", "actor recorded on imported issues (linear only)")
 	dryRun := fs.Bool("dry-run", false, "parse and validate, report counts, write nothing (linear only)")
 	unverified := fs.Bool("unverified", false, "accept a dump without an end record, whose completeness cannot be checked (trackd only)")
-	if err := parseSet(fs, args); err != nil {
+	names, err := parseArgs(fs, args, 2, "trackd import [--db <path>] <format> <file> (formats: trackd, linear)")
+	if err != nil {
 		return err
 	}
-	if fs.NArg() != 2 {
-		return usagef("usage: trackd import [--db <path>] <format> <file> (formats: trackd, linear)")
-	}
-	format, path := fs.Arg(0), fs.Arg(1)
+	format, path := names[0], names[1]
 	f, err := os.Open(path)
 	if err != nil {
 		return err
@@ -595,12 +599,16 @@ func cmdSetting(args []string) error {
 	db := fs.String("db", defaultDB(), "database path")
 	jsonOut := fs.Bool("json", false, "machine-readable output")
 	actor := fs.String("actor", "", "actor recorded on the audit trail (set only; default cli)")
-	if err := parseSet(fs, rest); err != nil {
+	names, err := collectArgs(fs, rest)
+	if err != nil {
+		return err
+	}
+	if err := checkEmptyFlags(fs); err != nil {
 		return err
 	}
 	switch sub {
 	case "list":
-		if fs.NArg() != 0 {
+		if len(names) != 0 {
 			return usagef("usage: trackd setting list [--db <path>] [--json]")
 		}
 		st, err := store.OpenReadOnly(*db)
@@ -622,10 +630,10 @@ func cmdSetting(args []string) error {
 		}
 		return w.Flush()
 	case "get":
-		if fs.NArg() != 1 {
+		if len(names) != 1 {
 			return usagef("usage: trackd setting get [--db <path>] [--json] <key>")
 		}
-		key := fs.Arg(0)
+		key := names[0]
 		st, err := store.OpenReadOnly(*db)
 		if err != nil {
 			return openError(*db, err)
@@ -646,10 +654,10 @@ func cmdSetting(args []string) error {
 		}
 		return usagef("unknown setting %q (run: trackd setting list)", key)
 	case "set":
-		if fs.NArg() != 2 {
+		if len(names) != 2 {
 			return usagef("usage: trackd setting set [--db <path>] [--actor <name>] <key> <value>")
 		}
-		key, value := fs.Arg(0), fs.Arg(1)
+		key, value := names[0], names[1]
 		if err := store.ValidateSetting(key, value); err != nil {
 			return usagef("%v", err)
 		}

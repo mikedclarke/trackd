@@ -81,7 +81,7 @@ func countEvents(t *testing.T, st *store.Store, key, action string) int {
 // caller's own write.
 func TestLostReplyUpdateWithExpectedVersion(t *testing.T) {
 	c, st, lost := lostReply(t, isMethod(http.MethodPatch))
-	created, err := c.CreateIssue(client.IssueCreate{Title: "contested"})
+	created, _, err := c.CreateIssue(client.IssueCreate{Title: "contested"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -107,7 +107,7 @@ func TestLostReplyKeyedAppend(t *testing.T) {
 	c, st, lost := lostReply(t, func(r *http.Request) bool {
 		return r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/description")
 	})
-	created, err := c.CreateIssue(client.IssueCreate{Title: "runbook"})
+	created, _, err := c.CreateIssue(client.IssueCreate{Title: "runbook"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -132,11 +132,11 @@ func TestLostReplyKeyedCommentEdit(t *testing.T) {
 	c, st, lost := lostReply(t, func(r *http.Request) bool {
 		return r.Method == http.MethodPatch && strings.Contains(r.URL.Path, "/comments/")
 	})
-	created, err := c.CreateIssue(client.IssueCreate{Title: "discussed"})
+	created, _, err := c.CreateIssue(client.IssueCreate{Title: "discussed"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	comment, err := c.AddComment(created.Key, client.CommentCreate{Body: "first draft"})
+	comment, _, err := c.AddComment(created.Key, client.CommentCreate{Body: "first draft"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -152,5 +152,67 @@ func TestLostReplyKeyedCommentEdit(t *testing.T) {
 	}
 	if n := countEvents(t, st, created.Key, "comment.updated"); n != 1 {
 		t.Errorf("comment.updated events = %d, want 1", n)
+	}
+}
+
+// A comment nobody gave a key, whose reply is lost, is sent again under the key
+// the client made for it and is on the issue once.
+func TestLostReplyUnkeyedComment(t *testing.T) {
+	c, st, lost := lostReply(t, func(r *http.Request) bool {
+		return r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/comments")
+	})
+	issue, _, err := st.CreateIssue(store.IssueInput{Title: "discussed"}, "seed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := c.AddComment(issue.Key, client.CommentCreate{Body: "handoff notes"}); err != nil {
+		t.Fatalf("comment after a lost reply: %v", err)
+	}
+	if lost.Load() != 1 {
+		t.Fatal("no reply was lost, so the test proved nothing")
+	}
+	comments, err := st.ListComments(issue.Key)
+	if err != nil || len(comments) != 1 {
+		t.Errorf("comments = %+v, %v; want the one", comments, err)
+	}
+}
+
+// A plain update whose reply is lost is sent again after another writer has
+// changed the same field. The retry must not put the old value back over theirs.
+func TestLostReplyPlainUpdateKeepsANewerChange(t *testing.T) {
+	var st *store.Store
+	patches := 0
+	c, st, lost := lostReply(t, func(r *http.Request) bool {
+		if r.Method != http.MethodPatch {
+			return false
+		}
+		if patches++; patches == 2 {
+			theirs := "Canceled"
+			if _, err := st.UpdateIssue("TSK-1", store.IssuePatch{Status: &theirs}, "sam"); err != nil {
+				t.Errorf("the other writer's update: %v", err)
+			}
+		}
+		return true
+	})
+	issue, _, err := st.CreateIssue(store.IssueInput{Title: "contested"}, "seed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ours := "In Progress"
+	if _, err := c.UpdateIssue(issue.Key, client.IssuePatch{Status: &ours}); err != nil {
+		t.Fatalf("update after a lost reply: %v", err)
+	}
+	if lost.Load() != 1 || patches != 2 {
+		t.Fatalf("lost %d replies over %d attempts, want 1 over 2", lost.Load(), patches)
+	}
+	got, err := st.GetIssue(issue.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != "Canceled" {
+		t.Errorf("status = %s, want the newer Canceled kept", got.Status)
+	}
+	if n := countEvents(t, st, issue.Key, "issue.updated"); n != 2 {
+		t.Errorf("issue.updated events = %d, want one from each writer", n)
 	}
 }

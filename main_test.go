@@ -362,3 +362,137 @@ func TestCommandsRefuseMissingDatabase(t *testing.T) {
 		})
 	}
 }
+
+// scratchDB makes a database holding one admin token and returns its path. The
+// working directory moves to a scratch folder too, so a command that ignores
+// its --db leaves nothing in the source tree.
+func scratchDB(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	t.Chdir(dir)
+	db := filepath.Join(dir, "trackd.db")
+	st, err := store.Open(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CreateToken("alex", store.RoleAdmin); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return db
+}
+
+// The server commands take their flags before or after the names, as the
+// client commands do and as the documentation writes them.
+func TestServerCommandsTakeFlagsOnEitherSide(t *testing.T) {
+	db := scratchDB(t)
+	dir := filepath.Dir(db)
+	runOK := func(args ...string) string {
+		t.Helper()
+		var err error
+		out := captureStdout(t, func() { err = run(args) })
+		if exitCode(err) != 0 {
+			t.Errorf("%v = %v (exit %d), want exit 0", args, err, exitCode(err))
+		}
+		return strings.TrimSpace(out)
+	}
+
+	runOK("token", "add", "dashboard", "--role", "read-only", "--db", db)
+	runOK("token", "add", "--db", db, "--role", "read-only", "screen")
+	list := runOK("token", "list", "--db", db)
+	for _, name := range []string{"dashboard", "screen"} {
+		if !strings.Contains(list, name) {
+			t.Errorf("token list has no %s:\n%s", name, list)
+		}
+	}
+	if n := strings.Count(list, "read-only"); n != 2 {
+		t.Errorf("%d read-only tokens, want 2:\n%s", n, list)
+	}
+	runOK("token", "revoke", "screen", "--db", db)
+	runOK("setting", "set", "issue_prefix", "ACME", "--db", db)
+	if got := runOK("setting", "get", "issue_prefix", "--db", db); got != "ACME" {
+		t.Errorf("issue_prefix = %q, want ACME", got)
+	}
+	// An empty value is how agent_label is switched off; only a flag's value
+	// may not be empty.
+	runOK("setting", "set", "agent_label", "", "--db", db)
+
+	snap := runOK("backup", "--db", db, "--to", filepath.Join(dir, "backups"))
+	runOK("restore", snap, "--db", filepath.Join(dir, "restored.db"))
+	dump := filepath.Join(dir, "dump.jsonl")
+	runOK("export", "--db", db, "--out", dump)
+	runOK("import", "trackd", dump, "--db", filepath.Join(dir, "imported.db"))
+}
+
+// notAnAddress keeps a serve that should have been refused from listening.
+const notAnAddress = "no-port"
+
+// An extra word is a mistake, not something to ignore: "backup --db t.db
+// other-disk" would otherwise report a copy that is not on that disk.
+func TestServerCommandsRefuseExtraWords(t *testing.T) {
+	db := scratchDB(t)
+	for _, args := range [][]string{
+		{"serve", "--db", db, "--addr", notAnAddress, "extra"},
+		{"token", "list", "--db", db, "extra"},
+		{"token", "add", "--db", db, "sam", "extra"},
+		{"token", "revoke", "--db", db, "alex", "extra"},
+		{"setting", "list", "--db", db, "extra"},
+		{"setting", "get", "--db", db, "issue_prefix", "extra"},
+		{"setting", "set", "--db", db, "issue_prefix", "ACME", "extra"},
+		{"backup", "--db", db, "extra"},
+		{"restore", "--db", "new.db", "snapshot.db", "extra"},
+		{"export", "--db", db, "extra"},
+		{"import", "--db", "new.db", "trackd", "dump.jsonl", "extra"},
+	} {
+		var err error
+		out := captureStdout(t, func() { err = run(args) })
+		if exitCode(err) != 2 || out != "" {
+			t.Errorf("%v = %v (exit %d), printed %q; want exit 2 and nothing done", args, err, exitCode(err), out)
+		}
+	}
+	if _, err := os.Stat("backups"); !os.IsNotExist(err) {
+		t.Errorf("a refused backup wrote its folder: %v", err)
+	}
+}
+
+// An empty --db is an unset shell variable. SQLite reads it as a private
+// throwaway database, so the command would report success and keep nothing.
+func TestServerCommandsRefuseAnEmptyFlagValue(t *testing.T) {
+	db := scratchDB(t)
+	dump := filepath.Join(filepath.Dir(db), "dump.jsonl")
+	if err := run([]string{"export", "--db", db, "--out", dump}); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(t.TempDir())
+	for _, args := range [][]string{
+		{"serve", "--db", "", "--addr", notAnAddress},
+		{"token", "add", "--db", "", "sam"},
+		{"token", "list", "--db", ""},
+		{"token", "revoke", "--db", "", "alex"},
+		{"setting", "list", "--db", ""},
+		{"setting", "get", "--db", "", "issue_prefix"},
+		{"setting", "set", "--db", "", "issue_prefix", "ACME"},
+		{"backup", "--db", ""},
+		{"restore", "--db", "", db},
+		{"export", "--db", ""},
+		{"export", "--db", db, "--out", ""},
+		{"import", "--db", "", "trackd", dump},
+	} {
+		var err error
+		out := captureStdout(t, func() { err = run(args) })
+		if exitCode(err) != 2 || out != "" {
+			t.Errorf("%q = %v (exit %d), printed %q; want exit 2 and nothing done", args, err, exitCode(err), out)
+		} else if !strings.Contains(err.Error(), "was given an empty value") {
+			t.Errorf("%q message = %q", args, err)
+		}
+	}
+	left, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range left {
+		t.Errorf("a refused command left %s behind", e.Name())
+	}
+}

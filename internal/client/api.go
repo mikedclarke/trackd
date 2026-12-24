@@ -139,12 +139,35 @@ func (in IssueCreate) body() map[string]any {
 	return body
 }
 
-func (c *Client) CreateIssue(in IssueCreate) (*store.Issue, error) {
-	var issue store.Issue
-	if err := c.Do("POST", "/api/v1/issues", nil, in.body(), &issue); err != nil {
-		return nil, err
+// CreateIssue creates an issue. created is false when the IdempotencyKey had
+// already been used: the issue returned is the one it made then, and nothing
+// was written now.
+func (c *Client) CreateIssue(in IssueCreate) (issue *store.Issue, created bool, err error) {
+	if in.IdempotencyKey, err = keyOrNew(in.IdempotencyKey); err != nil {
+		return nil, false, err
 	}
-	return &issue, nil
+	issue = &store.Issue{}
+	replayed, err := c.send("POST", "/api/v1/issues", nil, in.body(), issue)
+	if err != nil {
+		return nil, false, err
+	}
+	return issue, !replayed, nil
+}
+
+// keyOrNew returns the caller's idempotency key, or a generated one when there
+// is none. The client sends a request again when its reply is lost, and the key
+// is what lets the server recognise the repeat instead of doing the write
+// twice, or putting an old value back over somebody's newer one. Every attempt
+// of one call carries the same key.
+func keyOrNew(key string) (string, error) {
+	if key != "" {
+		return key, nil
+	}
+	raw := make([]byte, 16)
+	if _, err := rand.Read(raw); err != nil {
+		return "", fmt.Errorf("generating an idempotency key: %w", err)
+	}
+	return "auto-" + hex.EncodeToString(raw), nil
 }
 
 // IssuePatch is the body of PATCH /api/v1/issues/{key}. A nil pointer leaves
@@ -153,6 +176,7 @@ type IssuePatch struct {
 	Title              *string
 	Description        *string
 	ReplaceDescription bool
+	AppendDescription  *string // added to the end, in the same write as the other fields
 	Status             *string
 	Priority           *int
 	Project            *string
@@ -167,16 +191,15 @@ type IssuePatch struct {
 	Archived           *bool
 	Actor              string
 	// IdempotencyKey makes a repeat of the update a no-op on the server.
-	// UpdateIssue and UpdateIssues fill it in for a patch that carries an
-	// ExpectedVersion, which is the one update that is not safe to send twice.
+	// UpdateIssue and UpdateIssues fill it in when the caller sets none.
 	IdempotencyKey string
 }
 
 func (p IssuePatch) body() map[string]any {
 	body := map[string]any{}
 	for k, v := range map[string]*string{
-		"title": p.Title, "description": p.Description, "status": p.Status,
-		"project": p.Project, "parent": p.Parent, "assignee": p.Assignee,
+		"title": p.Title, "description": p.Description, "append_description": p.AppendDescription,
+		"status": p.Status, "project": p.Project, "parent": p.Parent, "assignee": p.Assignee,
 		"milestone": p.Milestone, "due_date": p.DueDate,
 	} {
 		if v != nil {
@@ -213,34 +236,9 @@ func (p IssuePatch) body() map[string]any {
 	return body
 }
 
-// keyed gives a patch guarded by an expected version an idempotency key when
-// the caller set none. The client sends a PATCH again when its reply is lost;
-// without a key the server would answer the second attempt with a version
-// conflict against the first attempt's own write. Every attempt of one call
-// carries the same key, so the server recognises the repeat.
-func (p IssuePatch) keyed() (IssuePatch, error) {
-	if p.ExpectedVersion == nil || p.IdempotencyKey != "" {
-		return p, nil
-	}
-	key, err := newIdempotencyKey()
-	if err != nil {
-		return p, err
-	}
-	p.IdempotencyKey = key
-	return p, nil
-}
-
-func newIdempotencyKey() (string, error) {
-	raw := make([]byte, 16)
-	if _, err := rand.Read(raw); err != nil {
-		return "", fmt.Errorf("generating an idempotency key: %w", err)
-	}
-	return "auto-" + hex.EncodeToString(raw), nil
-}
-
 func (c *Client) UpdateIssue(key string, p IssuePatch) (*store.Issue, error) {
-	p, err := p.keyed()
-	if err != nil {
+	var err error
+	if p.IdempotencyKey, err = keyOrNew(p.IdempotencyKey); err != nil {
 		return nil, err
 	}
 	var issue store.Issue
@@ -273,11 +271,11 @@ type IssueBatchResult struct {
 func (c *Client) UpdateIssues(updates []IssueBatchUpdate) ([]IssueBatchResult, error) {
 	items := make([]map[string]any, len(updates))
 	for i, u := range updates {
-		patch, err := u.Patch.keyed()
-		if err != nil {
+		var err error
+		if u.Patch.IdempotencyKey, err = keyOrNew(u.Patch.IdempotencyKey); err != nil {
 			return nil, err
 		}
-		item := patch.body()
+		item := u.Patch.body()
 		item["key"] = u.Key
 		items[i] = item
 	}
@@ -297,17 +295,16 @@ type DescriptionAppend struct {
 	IdempotencyKey string
 }
 
-// AppendDescription adds text to the end of an issue description. It is the
-// only way to add to a description that is already written: a plain patch is
-// refused by the server. With an IdempotencyKey the append is safe to repeat,
-// so it is retried like a keyed create; without one it is sent once.
+// AppendDescription adds text to the end of an issue description and changes
+// nothing else.
 func (c *Client) AppendDescription(key string, in DescriptionAppend) (*store.Issue, error) {
-	body := map[string]any{"append": in.Text}
+	idempotencyKey, err := keyOrNew(in.IdempotencyKey)
+	if err != nil {
+		return nil, err
+	}
+	body := map[string]any{"append": in.Text, "idempotency_key": idempotencyKey}
 	if in.Actor != "" {
 		body["actor"] = in.Actor
-	}
-	if in.IdempotencyKey != "" {
-		body["idempotency_key"] = in.IdempotencyKey
 	}
 	var issue store.Issue
 	if err := c.Do("POST", "/api/v1/issues/"+url.PathEscape(key)+"/description", nil, body, &issue); err != nil {
@@ -334,22 +331,27 @@ type CommentCreate struct {
 	IdempotencyKey string
 }
 
-func (c *Client) AddComment(key string, in CommentCreate) (*store.Comment, error) {
-	body := map[string]any{"body": in.Body}
+// AddComment comments on an issue. created is false when the IdempotencyKey had
+// already been used there: the comment returned is the one it made then, and
+// nothing was written now.
+func (c *Client) AddComment(key string, in CommentCreate) (comment *store.Comment, created bool, err error) {
+	idempotencyKey, err := keyOrNew(in.IdempotencyKey)
+	if err != nil {
+		return nil, false, err
+	}
+	body := map[string]any{"body": in.Body, "idempotency_key": idempotencyKey}
 	if in.ParentID != 0 {
 		body["parent_id"] = in.ParentID
 	}
 	if in.Actor != "" {
 		body["actor"] = in.Actor
 	}
-	if in.IdempotencyKey != "" {
-		body["idempotency_key"] = in.IdempotencyKey
+	comment = &store.Comment{}
+	replayed, err := c.send("POST", "/api/v1/issues/"+url.PathEscape(key)+"/comments", nil, body, comment)
+	if err != nil {
+		return nil, false, err
 	}
-	var comment store.Comment
-	if err := c.Do("POST", "/api/v1/issues/"+url.PathEscape(key)+"/comments", nil, body, &comment); err != nil {
-		return nil, err
-	}
-	return &comment, nil
+	return comment, !replayed, nil
 }
 
 // CommentEdit is the body of PATCH /api/v1/comments/{id}.
@@ -360,15 +362,15 @@ type CommentEdit struct {
 }
 
 // UpdateComment rewrites a comment body. The original is kept in the audit
-// trail, as every mutation is. With an IdempotencyKey a repeat of the edit
-// records nothing more.
+// trail, as every mutation is.
 func (c *Client) UpdateComment(id int64, in CommentEdit) (*store.Comment, error) {
-	body := map[string]any{"body": in.Body}
+	idempotencyKey, err := keyOrNew(in.IdempotencyKey)
+	if err != nil {
+		return nil, err
+	}
+	body := map[string]any{"body": in.Body, "idempotency_key": idempotencyKey}
 	if in.Actor != "" {
 		body["actor"] = in.Actor
-	}
-	if in.IdempotencyKey != "" {
-		body["idempotency_key"] = in.IdempotencyKey
 	}
 	var comment store.Comment
 	if err := c.Do("PATCH", "/api/v1/comments/"+strconv.FormatInt(id, 10), nil, body, &comment); err != nil {

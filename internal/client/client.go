@@ -4,8 +4,10 @@ package client
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -49,9 +51,10 @@ func (e *APIError) Error() string {
 	return fmt.Sprintf("%s (HTTP %d %s)", e.Message, e.Status, e.Code)
 }
 
-// TransportError is a failure to reach the server at all: connection refused,
-// a timeout, a dropped connection. Retries happen underneath it, so seeing one
-// means every attempt failed.
+// TransportError is a failure to reach the server or to hear its whole answer:
+// connection refused, a timeout, a connection dropped before or during the
+// reply. Retries happen underneath it, so seeing one means every attempt
+// failed.
 type TransportError struct {
 	Op  string
 	Err error
@@ -63,11 +66,21 @@ func (e *TransportError) Unwrap() error { return e.Err }
 // Do sends one API request, marshalling body as JSON and decoding the response
 // into out. Both may be nil.
 func (c *Client) Do(method, path string, query url.Values, body, out any) error {
+	_, err := c.send(method, path, query, body, out)
+	return err
+}
+
+// send is Do for a create that carries an idempotency key. replayed reports
+// that the first attempt was answered 200 and not 201: the key had already been
+// used, so this call wrote nothing. A 200 on a later attempt is not a replay in
+// that sense, because the write it repeats is this call's own, whose reply was
+// lost.
+func (c *Client) send(method, path string, query url.Values, body, out any) (replayed bool, err error) {
 	var payload []byte
 	if body != nil {
 		b, err := json.Marshal(body)
 		if err != nil {
-			return err
+			return false, err
 		}
 		payload = b
 	}
@@ -77,33 +90,33 @@ func (c *Client) Do(method, path string, query url.Values, body, out any) error 
 	}
 	// A POST creates or appends something. Repeating one without an
 	// idempotency key could do it twice, so only POSTs carrying a key are
-	// retried. Every other method is safe to repeat: a GET reads, and a PATCH
-	// sets fields to the values it names, except one guarded by an expected
-	// version, which the typed call gives a key of its own.
+	// retried; the typed calls give one to every write the server takes a key
+	// on. Every other method is safe to repeat: a GET reads, and a PATCH sets
+	// fields to the values it names.
 	repeatable := method != http.MethodPost || hasIdempotencyKey(payload)
 	for attempt := 0; ; attempt++ {
 		if attempt > 0 {
 			time.Sleep(c.delays[attempt-1])
 		}
-		err := c.attempt(method, u, payload, out)
+		status, err := c.attempt(method, u, payload, out)
 		if err == nil {
-			return nil
+			return attempt == 0 && status == http.StatusOK, nil
 		}
 		if !repeatable || !worthRetrying(err) || attempt == len(c.delays) {
-			return err
+			return false, err
 		}
 	}
 }
 
-// attempt performs one HTTP round trip.
-func (c *Client) attempt(method, u string, payload []byte, out any) error {
+// attempt performs one HTTP round trip and returns the status of a success.
+func (c *Client) attempt(method, u string, payload []byte, out any) (int, error) {
 	var reader io.Reader = http.NoBody
 	if payload != nil {
 		reader = bytes.NewReader(payload)
 	}
 	req, err := http.NewRequest(method, u, reader)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if c.token != "" {
 		req.Header.Set("Authorization", "Bearer "+c.token)
@@ -113,24 +126,27 @@ func (c *Client) attempt(method, u string, payload []byte, out any) error {
 	}
 	resp, err := c.httpc.Do(req)
 	if err != nil {
-		return &TransportError{Op: method + " " + u, Err: err}
+		return 0, &TransportError{Op: method + " " + u, Err: err}
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {
-		return readAPIError(resp)
+		return 0, readAPIError(resp)
 	}
 	if out == nil {
 		_, _ = io.Copy(io.Discard, resp.Body)
-		return nil
+		return resp.StatusCode, nil
 	}
 	if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
-		return fmt.Errorf("decoding the response to %s: %w", u, err)
+		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.As(err, new(net.Error)) {
+			return 0, &TransportError{Op: method + " " + u, Err: err}
+		}
+		return 0, fmt.Errorf("decoding the response to %s: %w", u, err)
 	}
-	return nil
+	return resp.StatusCode, nil
 }
 
 // worthRetrying reports whether another attempt could plausibly succeed: the
-// server said it was busy, or we never reached it.
+// server said it was busy, or its answer never arrived whole.
 func worthRetrying(err error) bool {
 	switch e := err.(type) {
 	case *APIError:
