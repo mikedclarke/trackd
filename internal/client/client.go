@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -196,12 +197,24 @@ func apiErrorFrom(status int, statusText string, body []byte) error {
 		Code  string `json:"code"`
 	}
 	if json.Unmarshal(body, &payload) == nil && payload.Error != "" {
-		e.Message = payload.Error
+		e.Message = refusal(payload.Code, payload.Error)
 		if payload.Code != "" {
 			e.Code = payload.Code
 		}
 	}
 	return e
+}
+
+// unknownLabel is the server's wording for a label that does not exist.
+var unknownLabel = regexp.MustCompile(`^label (".*"): invalid reference$`)
+
+// refusal is the server's message, except for a label that does not exist,
+// which reads as what is wrong and the command that lists the ones there are.
+func refusal(code, message string) string {
+	if m := unknownLabel.FindStringSubmatch(message); m != nil && code == "invalid_ref" {
+		return "no label named " + m[1] + " (trackd label list)"
+	}
+	return message
 }
 
 // hasIdempotencyKey reports whether a request body carries a non-empty

@@ -10,12 +10,14 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"syscall"
 	"testing"
 
 	"github.com/mikedclarke/trackd/internal/client"
+	"github.com/mikedclarke/trackd/internal/server"
 	"github.com/mikedclarke/trackd/internal/store"
 )
 
@@ -553,10 +555,10 @@ func TestClientTokenFromFile(t *testing.T) {
 	}
 }
 
-// A bare issue verb at the top level (`trackd show TSK-1`) is the common wrong
+// A bare issue verb that writes, at the top level (`trackd create`), is a wrong
 // guess; the error names the real command instead of dumping the usage screen.
 func TestTopLevelDidYouMean(t *testing.T) {
-	for _, cmd := range []string{"show", "list", "create", "update", "append", "relate"} {
+	for _, cmd := range []string{"create", "update", "append", "relate"} {
 		err := run([]string{cmd})
 		if err == nil || !strings.Contains(err.Error(), "did you mean") ||
 			!strings.Contains(err.Error(), "trackd issue "+cmd) {
@@ -745,7 +747,7 @@ func TestIssueGetViewAliasShow(t *testing.T) {
 
 // The `comment <x>` hint covers the create verbs and `-`, not just a key.
 func TestCommentHintBroadened(t *testing.T) {
-	for _, sub := range []string{"create", "add", "new", "-"} {
+	for _, sub := range []string{"create", "new", "-"} {
 		err := cmdComment([]string{sub})
 		var usage *usageError
 		if !errors.As(err, &usage) {
@@ -914,8 +916,8 @@ func TestIssueListFlatOutput(t *testing.T) {
 		t.Fatalf("tsv lines = %d, want 2 (no header): %q", len(lines), out)
 	}
 	first := strings.Split(lines[0], "\t")
-	if len(first) != len(issueColumns) {
-		t.Fatalf("tsv row has %d columns, want %d: %q", len(first), len(issueColumns), lines[0])
+	if len(first) != len(defaultColumns) {
+		t.Fatalf("tsv row has %d columns, want %d: %q", len(first), len(defaultColumns), lines[0])
 	}
 	if first[0] != "TSK-1" || first[2] != "2" {
 		t.Errorf("tsv row = %q, want key TSK-1 and priority 2", lines[0])
@@ -1246,6 +1248,7 @@ func stubAPI(t *testing.T, h http.HandlerFunc) {
 // apiRequest is one request a recording stub received.
 type apiRequest struct {
 	route string
+	query string
 	body  map[string]any
 }
 
@@ -1255,7 +1258,7 @@ func recordAPI(t *testing.T, status int, reply any) *[]apiRequest {
 	t.Helper()
 	var sent []apiRequest
 	stubAPI(t, func(w http.ResponseWriter, r *http.Request) {
-		req := apiRequest{route: r.Method + " " + r.URL.Path}
+		req := apiRequest{route: r.Method + " " + r.URL.Path, query: r.URL.RawQuery}
 		if r.Method != http.MethodGet {
 			if err := json.NewDecoder(r.Body).Decode(&req.body); err != nil {
 				t.Errorf("%s body: %v", req.route, err)
@@ -1555,5 +1558,402 @@ func TestAllHelpPromisesNoMoreThanItDoes(t *testing.T) {
 	}
 	if strings.Contains(help, "skipped") {
 		t.Error("issue list --help still claims nothing is skipped")
+	}
+}
+
+// An alias is the command it stands for: the same requests, the same output.
+func TestAliasesRunTheCommandTheyStandFor(t *testing.T) {
+	reply := map[string]any{
+		"id": 7, "key": "TSK-1", "issue_key": "TSK-1", "title": "Export", "status": "Todo", "actor": "alex",
+		"issues":   []any{map[string]any{"key": "TSK-1", "status": "Todo", "title": "Export"}},
+		"comments": []any{map[string]any{"id": 7, "issue_key": "TSK-1", "body": "hello", "actor": "alex"}},
+	}
+	for _, tc := range []struct {
+		alias, command []string
+	}{
+		{[]string{"show", "TSK-1"}, []string{"issue", "show", "TSK-1"}},
+		{[]string{"get", "TSK-1", "--json"}, []string{"issue", "show", "TSK-1", "--json"}},
+		{[]string{"list", "--status", "Todo", "-q", "export"}, []string{"issue", "list", "--status", "Todo", "-q", "export"}},
+		{[]string{"comment", "add", "TSK-1", "--body", "hello", "--idempotency-key", "k"},
+			[]string{"issue", "comment", "TSK-1", "--body", "hello", "--idempotency-key", "k"}},
+		{[]string{"issue", "show", "TSK-1", "--comments"}, []string{"issue", "show", "TSK-1"}},
+	} {
+		t.Run(strings.Join(tc.alias, " "), func(t *testing.T) {
+			sent := recordAPI(t, 200, reply)
+			var err error
+			want := captureStdout(t, func() { err = run(tc.command) })
+			if err != nil || len(*sent) == 0 {
+				t.Fatalf("%v = %v, sent %+v", tc.command, err, *sent)
+			}
+			wantSent := *sent
+
+			sent = recordAPI(t, 200, reply)
+			got := captureStdout(t, func() { err = run(tc.alias) })
+			if err != nil || got != want {
+				t.Errorf("%v printed %q, %v; want %q", tc.alias, got, err, want)
+			}
+			if !reflect.DeepEqual(*sent, wantSent) {
+				t.Errorf("%v sent %+v, want %+v", tc.alias, *sent, wantSent)
+			}
+		})
+	}
+}
+
+func TestVersionFlag(t *testing.T) {
+	var err error
+	want := captureStdout(t, func() { err = run([]string{"version"}) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := captureStdout(t, func() { err = run([]string{"--version"}) }); err != nil || got != want {
+		t.Errorf("--version printed %q, %v; want %q", got, err, want)
+	}
+}
+
+// A file flag sends the file as it stands. A file that holds nothing, one that
+// cannot be read, or a file and a text together is refused before anything is
+// sent.
+func TestTextFromAFile(t *testing.T) {
+	dir := t.TempDir()
+	notes, empty := filepath.Join(dir, "notes.md"), filepath.Join(dir, "empty.md")
+	const text = "first line\n\n- `a point`\n"
+	if err := os.WriteFile(notes, []byte(text), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(empty, []byte("\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		command            []string
+		textFlag, fileFlag string
+		field              string
+	}{
+		{[]string{"issue", "comment", "TSK-1"}, "body", "body-file", "body"},
+		{[]string{"comment", "edit", "7"}, "body", "body-file", "body"},
+		{[]string{"issue", "append", "TSK-1"}, "text", "text-file", "append"},
+		{[]string{"issue", "append", "TSK-1"}, "text", "body-file", "append"},
+	} {
+		t.Run(tc.command[0]+" "+tc.command[1]+" --"+tc.fileFlag, func(t *testing.T) {
+			with := func(extra ...string) []string { return append(append([]string{}, tc.command...), extra...) }
+			reply := map[string]any{"id": 7, "key": "TSK-1", "issue_key": "TSK-1"}
+			sent := recordAPI(t, 200, reply)
+			var err error
+			captureStdout(t, func() { err = run(with("--"+tc.fileFlag, notes)) })
+			if err != nil || len(*sent) != 1 {
+				t.Fatalf("sent %+v, %v", *sent, err)
+			}
+			if got := (*sent)[0].body[tc.field]; got != text {
+				t.Errorf("%s = %q, want the file as it stands, %q", tc.field, got, text)
+			}
+
+			for _, refused := range []struct {
+				args []string
+				want string
+			}{
+				{with("--"+tc.fileFlag, notes, "--"+tc.textFlag, "hello"), "both give the text; pass one"},
+				{with("--"+tc.fileFlag, empty), empty + ": file was empty"},
+				{with("--"+tc.fileFlag, filepath.Join(dir, "absent.md")), "-file: open " + filepath.Join(dir, "absent.md")},
+			} {
+				sent := recordAPI(t, 200, reply)
+				captureStdout(t, func() { err = run(refused.args) })
+				if exitCode(err) != 2 || !strings.Contains(err.Error(), refused.want) {
+					t.Errorf("%v = %v (exit %d), want a usage error saying %q", refused.args, err, exitCode(err), refused.want)
+				}
+				if len(*sent) != 0 {
+					t.Errorf("%v still sent %+v", refused.args, *sent)
+				}
+			}
+		})
+	}
+}
+
+// An unknown flag names the command and what to type instead: the flag that
+// was meant where that is known, otherwise every flag there is.
+func TestUnknownFlagSaysWhatExists(t *testing.T) {
+	sent := recordAPI(t, 200, map[string]any{})
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"issue", "update", "TSK-1", "--state", "Done"}, "issue update has no --state; did you mean --status?"},
+		{[]string{"issue", "list", "-state=Done"}, "issue list has no --state; did you mean --status?"},
+		{[]string{"issue", "create", "--title", "x", "--labels", "ready"}, "issue create has no --labels; did you mean --label?"},
+		{[]string{"issue", "comment", "TSK-1", "--foo", "x"},
+			"issue comment has no --foo; its flags are --actor --body --body-file --idempotency-key --json --parent"},
+		// No label flag here, so the near miss for --labels does not apply.
+		{[]string{"issue", "events", "TSK-1", "--labels", "x"}, "issue events has no --labels; its flags are --json --limit"},
+		{[]string{"backup", "--foo"}, "backup has no --foo; its flags are --db --keep --to"},
+		// --url is a flag of its own on this one, not half of --url/--token.
+		{[]string{"service", "status", "--foo"}, "service status has no --foo; its flags are --json --label --url"},
+	} {
+		var err error
+		captureStdout(t, func() { err = run(tc.args) })
+		if exitCode(err) != 2 || err.Error() != tc.want {
+			t.Errorf("%v = %v (exit %d)\nwant %s", tc.args, err, exitCode(err), tc.want)
+		}
+	}
+	if len(*sent) != 0 {
+		t.Errorf("refused commands still sent %+v", *sent)
+	}
+}
+
+func TestUnknownIssueVerbGivesTheCommand(t *testing.T) {
+	const update = "trackd issue update <key> --status <name>"
+	for verb, want := range map[string]string{
+		"state":    update,
+		"move":     update,
+		"close":    update,
+		"edit":     update,
+		"label":    "trackd issue update <key> --add-label <name>",
+		"search":   "trackd issue list -q <words>",
+		"comments": "trackd comment list <key>",
+	} {
+		err := run([]string{"issue", verb, "TSK-1"})
+		want = fmt.Sprintf("unknown issue subcommand %q; use: %s", verb, want)
+		if exitCode(err) != 2 || err.Error() != want {
+			t.Errorf("issue %s = %v (exit %d), want %q", verb, err, exitCode(err), want)
+		}
+	}
+	if err := run([]string{"issue", "frobnicate"}); exitCode(err) != 2 || err.Error() != `unknown issue subcommand "frobnicate"` {
+		t.Errorf("issue frobnicate = %v (exit %d), want the plain error", err, exitCode(err))
+	}
+}
+
+// The refusal of a label that does not exist says how to see the ones that do,
+// for one issue and for an item of a batch.
+func TestUnknownLabelPointsAtTheList(t *testing.T) {
+	const want = `no label named "nope" (trackd label list)`
+	refusal := map[string]any{"error": `label "nope": invalid reference`, "code": "invalid_ref"}
+
+	recordAPI(t, 422, refusal)
+	var err error
+	out := captureStdout(t, func() { err = run([]string{"issue", "update", "TSK-1", "--add-label", "nope", "--json"}) })
+	if exitCode(err) != 2 || err.Error() != want+" (HTTP 422 invalid_ref)" {
+		t.Errorf("one issue = %v (exit %d), want %q", err, exitCode(err), want)
+	}
+	if out != "" {
+		t.Errorf("printed %q before the error was reported", out)
+	}
+	if obj := errorObject(err); obj["error"] != want || obj["code"] != "invalid_ref" || obj["exit"] != 2 {
+		t.Errorf("--json error = %v", obj)
+	}
+
+	recordAPI(t, 200, map[string]any{"results": []any{
+		map[string]any{"key": "TSK-1", "ok": false, "status": 422, "error": refusal["error"], "code": refusal["code"]},
+	}})
+	out = captureStdout(t, func() { err = run([]string{"issue", "update", "TSK-1", "TSK-2", "--add-label", "nope"}) })
+	if exitCode(err) != 2 || out != "TSK-1 failed: "+want+" (HTTP 422 invalid_ref)\n" {
+		t.Errorf("a batch printed %q, %v (exit %d)", out, err, exitCode(err))
+	}
+
+	// Any other invalid reference is the server's own words.
+	recordAPI(t, 422, map[string]any{"error": `status "Nope": invalid reference`, "code": "invalid_ref"})
+	captureStdout(t, func() { err = run([]string{"issue", "update", "TSK-1", "--status", "Nope"}) })
+	if want := `status "Nope": invalid reference (HTTP 422 invalid_ref)`; err == nil || err.Error() != want {
+		t.Errorf("unknown status = %v, want %q", err, want)
+	}
+}
+
+// The message above is recognised by the server's wording, so this holds the
+// two together against the real one.
+func TestUnknownLabelFromTheRealServer(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	token, err := st.CreateToken("builder", "agent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stubAPI(t, server.New(st, "test").Handler().ServeHTTP)
+	t.Setenv("TRACKD_TOKEN", token)
+	for _, args := range [][]string{
+		{"issue", "create", "--title", "x", "--label", "nope"},
+		{"issue", "list", "--label", "nope"},
+	} {
+		captureStdout(t, func() { err = run(args) })
+		if exitCode(err) != 2 || !strings.HasPrefix(err.Error(), `no label named "nope" (trackd label list)`) {
+			t.Errorf("%v = %v (exit %d)", args, err, exitCode(err))
+		}
+	}
+}
+
+// Group help has a line per verb with its main flags. Asked for with --help it
+// is on stdout; a group with nothing after it carries the same text as a usage
+// error. Every flag it names has to exist on that verb.
+func TestGroupHelpListsVerbsWithTheirFlags(t *testing.T) {
+	for group, verbs := range map[string][]string{
+		"issue":   {"list", "show", "create", "update", "append", "comment", "relate", "events"},
+		"comment": {"add", "list", "edit"},
+	} {
+		var err error
+		help := captureStdout(t, func() { err = run([]string{group, "--help"}) })
+		if err != nil {
+			t.Errorf("%s --help = %v", group, err)
+		}
+		if err := run([]string{group}); exitCode(err) != 2 || err.Error()+"\n" != help {
+			t.Errorf("%s with nothing after it = %v (exit %d), want the help as a usage error", group, err, exitCode(err))
+		}
+		lines := strings.Split(strings.TrimSuffix(help, "\n"), "\n")
+		if len(lines) != len(verbs)+1 {
+			t.Errorf("%s --help is %d lines, want a usage line and one per verb:\n%s", group, len(lines), help)
+			continue
+		}
+		for i, verb := range verbs {
+			words := strings.Fields(lines[i+1])
+			if words[0] != verb {
+				t.Errorf("%s --help line %d is %q, want %s", group, i+2, lines[i+1], verb)
+				continue
+			}
+			all, flags := helpText(t, group, verb), 0
+			for _, word := range words {
+				if !strings.HasPrefix(word, "-") {
+					continue
+				}
+				flags++
+				if name := strings.Trim(word, "-,"); !strings.Contains(all, "  -"+name+"\n") && !strings.Contains(all, "  -"+name+" ") {
+					t.Errorf("%s --help names %s, which %s %s does not have", group, word, group, verb)
+				}
+			}
+			if flags == 0 {
+				t.Errorf("%s --help names no flag for %s", group, verb)
+			}
+		}
+	}
+}
+
+// --last trims what is printed and says how much it left out; the requests are
+// the ones made without it.
+func TestIssueShowLast(t *testing.T) {
+	comments := []any{}
+	for i := 1; i <= 5; i++ {
+		comments = append(comments, map[string]any{"id": i, "issue_key": "TSK-1", "actor": "alex", "body": fmt.Sprintf("note %d", i)})
+	}
+	reply := map[string]any{"key": "TSK-1", "title": "Export", "comments": comments}
+
+	sent := recordAPI(t, 200, reply)
+	var err error
+	captureStdout(t, func() { err = run([]string{"issue", "show", "TSK-1"}) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	plain := *sent
+
+	sent = recordAPI(t, 200, reply)
+	out := captureStdout(t, func() { err = run([]string{"issue", "show", "TSK-1", "--last", "2"}) })
+	if _, got, _ := strings.Cut(out, "Comments (5):\n"); err != nil || got != "  earlier comments left out: 3\n  [4  alex] note 4\n  [5  alex] note 5\n" {
+		t.Errorf("--last 2 printed %q, %v", out, err)
+	}
+	if !reflect.DeepEqual(*sent, plain) {
+		t.Errorf("--last sent %+v, want %+v", *sent, plain)
+	}
+	out = captureStdout(t, func() { err = run([]string{"issue", "show", "TSK-1", "--last", "5"}) })
+	if err != nil || strings.Contains(out, "left out") || !strings.Contains(out, "note 1") {
+		t.Errorf("--last 5 of 5 printed %q, %v; want every comment and no line about the rest", out, err)
+	}
+
+	for _, tc := range []struct {
+		args  []string
+		ids   []int64
+		total any
+	}{
+		{[]string{"issue", "show", "TSK-1", "--json", "--last", "2"}, []int64{4, 5}, float64(5)},
+		{[]string{"issue", "show", "TSK-1", "--json", "--last", "9"}, []int64{1, 2, 3, 4, 5}, float64(5)},
+		{[]string{"issue", "show", "TSK-1", "--json"}, []int64{1, 2, 3, 4, 5}, nil},
+	} {
+		out := captureStdout(t, func() { err = run(tc.args) })
+		var got struct {
+			Comments []store.Comment `json:"comments"`
+			Total    any             `json:"comments_total"`
+		}
+		if jsonErr := json.Unmarshal([]byte(out), &got); err != nil || jsonErr != nil {
+			t.Errorf("%v printed %q, %v, %v", tc.args, out, err, jsonErr)
+			continue
+		}
+		var ids []int64
+		for _, c := range got.Comments {
+			ids = append(ids, c.ID)
+		}
+		if !reflect.DeepEqual(ids, tc.ids) || got.Total != tc.total {
+			t.Errorf("%v = comments %v, total %v; want %v, %v", tc.args, ids, got.Total, tc.ids, tc.total)
+		}
+	}
+
+	sent = recordAPI(t, 200, reply)
+	for _, n := range []string{"0", "-1"} {
+		captureStdout(t, func() { err = run([]string{"issue", "show", "TSK-1", "--last", n}) })
+		if exitCode(err) != 2 || len(*sent) != 0 {
+			t.Errorf("--last %s = %v (exit %d), sent %+v; want a usage error and no request", n, err, exitCode(err), *sent)
+		}
+	}
+}
+
+// A bare number is a key: the server puts the configured prefix on it.
+func TestDigitsOnlyKeys(t *testing.T) {
+	for _, tc := range []struct {
+		args  []string
+		stdin string
+		route string
+	}{
+		{[]string{"issue", "show", "42"}, "", "GET /api/v1/issues/42"},
+		{[]string{"comment", "42", "--body", "-"}, "hello\n", "POST /api/v1/issues/42/comments"},
+		{[]string{"comment", "edit", "7", "--body", "hello"}, "", "PATCH /api/v1/comments/7"},
+		{[]string{"issue", "update", "42", "--status", "Done"}, "", "PATCH /api/v1/issues/42"},
+	} {
+		sent := recordAPI(t, 200, map[string]any{"id": 7, "key": "TSK-42", "issue_key": "TSK-42"})
+		var err error
+		withStdin(t, tc.stdin, func() {
+			captureStdout(t, func() { err = run(tc.args) })
+		})
+		if err != nil || len(*sent) == 0 || (*sent)[0].route != tc.route {
+			t.Errorf("%v sent %+v, %v; want %s", tc.args, *sent, err, tc.route)
+		}
+	}
+}
+
+// An update of several issues takes full keys. A bare number among several
+// words is most often the end of an unquoted flag value ("--title Phase 2"),
+// and reading it as a key would change an issue nobody named.
+func TestSeveralKeysNeedTheirFullForm(t *testing.T) {
+	for _, args := range [][]string{
+		{"issue", "update", "TSK-1", "--title", "Phase", "2"},
+		{"issue", "update", "41", "--title", "Phase", "2"},
+		{"issue", "update", "41", "42", "--status", "Done"},
+		{"issue", "update", "TSK-1", "42", "--status", "Done"},
+	} {
+		sent := recordAPI(t, 200, map[string]any{"results": []any{}})
+		var err error
+		captureStdout(t, func() { err = run(args) })
+		if exitCode(err) != 2 || len(*sent) != 0 {
+			t.Errorf("%v = %v (exit %d), sent %+v; want a usage error and nothing sent", args, err, exitCode(err), *sent)
+		} else if !strings.Contains(err.Error(), "quote a flag value that has spaces") {
+			t.Errorf("%v message = %q", args, err)
+		}
+	}
+	sent := recordAPI(t, 200, map[string]any{"results": []any{}})
+	var err error
+	captureStdout(t, func() { err = run([]string{"issue", "update", "TSK-1", "TSK-2", "--status", "Done"}) })
+	if err != nil || len(*sent) != 1 || (*sent)[0].route != "PATCH /api/v1/issues" {
+		t.Errorf("full keys sent %+v, %v; want one batch PATCH", *sent, err)
+	}
+}
+
+// due, updated and parent can be asked for by name, and print what issue show
+// prints for them. The columns printed when none are named stay as they were:
+// scripts read them by position.
+func TestDueUpdatedAndParentColumns(t *testing.T) {
+	recordAPI(t, 200, map[string]any{"issues": []any{
+		map[string]any{"key": "TSK-1", "status": "Todo", "title": "Export", "due_date": "2027-01-31", "updated_at": "2027-01-02T03:04:05.000Z", "parent": "TSK-9"},
+		map[string]any{"key": "TSK-2", "status": "Todo", "title": "Import"},
+	}})
+	var err error
+	out := captureStdout(t, func() { err = run([]string{"issue", "list", "--tsv", "--columns", "key,due,updated,parent"}) })
+	if want := "TSK-1\t2027-01-31\t2027-01-02T03:04:05.000Z\tTSK-9\nTSK-2\t-\t-\t-\n"; err != nil || out != want {
+		t.Errorf("printed %q, %v; want %q", out, err, want)
+	}
+	out = captureStdout(t, func() { err = run([]string{"issue", "list", "--tsv"}) })
+	if want := "TSK-1\tTodo\t0\t-\t-\t-\tExport\nTSK-2\tTodo\t0\t-\t-\t-\tImport\n"; err != nil || out != want {
+		t.Errorf("with no columns named printed %q, %v; want %q", out, err, want)
 	}
 }

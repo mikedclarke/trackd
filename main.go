@@ -55,13 +55,17 @@ func run(args []string) error {
 	}
 	cmd, rest := args[0], args[1:]
 	switch cmd {
-	case "version":
+	case "version", "--version":
 		fmt.Println("trackd", version)
 		return nil
 	case "serve":
 		return cmdServe(rest)
 	case "issue":
 		return cmdIssue(rest)
+	case "show", "get":
+		return issueShow(rest)
+	case "list":
+		return issueList(rest)
 	case "comment":
 		return cmdComment(rest)
 	case "events":
@@ -100,9 +104,9 @@ func run(args []string) error {
 		usage()
 		return nil
 	default:
-		// The common wrong guess is an issue subcommand at the top level
-		// (`trackd show TSK-1`, `trackd list`); point at the real command
-		// instead of dumping the whole usage screen.
+		// An issue subcommand that writes, typed at the top level (`trackd
+		// create`): point at the real command instead of dumping the whole
+		// usage screen. The ones that only read simply run, above.
 		if nested := issueSubcommandGuess(cmd); nested != "" {
 			return usagef("unknown command %q; did you mean %q?", cmd, nested)
 		}
@@ -115,7 +119,7 @@ func run(args []string) error {
 // the command the caller meant, or "" when it is not one of them.
 func issueSubcommandGuess(cmd string) string {
 	switch cmd {
-	case "list", "show", "get", "create", "update", "append", "relate":
+	case "create", "update", "append", "relate":
 		return "trackd issue " + cmd
 	}
 	return ""
