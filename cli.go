@@ -84,12 +84,17 @@ func usagef(format string, args ...any) error {
 	return &usageError{msg: fmt.Sprintf(format, args...)}
 }
 
-// issueKeyShape matches an issue key like TSK-742 in any case, with digits
+// fullKeyShape matches an issue key like TSK-742 in any case, with digits
 // allowed after the first letter, so it matches every key an issue_prefix can
 // make plus imported ones. A multi-key update checks each bare word against
-// it, so an unquoted flag value ("--title Fix the bug") is refused instead of
-// being read as more keys.
-var issueKeyShape = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9]*-[0-9]+$`)
+// it, so an unquoted flag value ("--title Fix the bug", "--title Phase 2") is
+// refused instead of being read as more keys. issueKeyShape also matches a
+// bare number, which the server puts the configured prefix on: that names an
+// issue wherever a command takes one key.
+var (
+	fullKeyShape  = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9]*-[0-9]+$`)
+	issueKeyShape = regexp.MustCompile(`^([A-Za-z][A-Za-z0-9]*-)?[0-9]+$`)
+)
 
 // oneOf returns the non-empty value of two flags that mean the same thing (a
 // primary name and an alias), or a usage error if both are set. Empty is a
@@ -165,6 +170,27 @@ func readValue(flagName, v string) (string, error) {
 	return text, nil
 }
 
+// textValue is the text a command writes: the value of its text flag, or the
+// whole of the file its file flag names, kept byte for byte like standard
+// input and refused like it when there is nothing in it. "" means neither flag
+// was given; the caller enforces "required".
+func textValue(textFlag, text, fileFlag, path string) (string, error) {
+	if path == "" {
+		return readValue(textFlag, text)
+	}
+	if text != "" {
+		return "", usagef("--%s and --%s both give the text; pass one", textFlag, fileFlag)
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return "", usagef("--%s: %v", fileFlag, err)
+	}
+	if len(bytes.TrimSpace(b)) == 0 {
+		return "", usagef("--%s %s: file was empty", fileFlag, path)
+	}
+	return string(b), nil
+}
+
 // parseSet parses one flag set and turns a bad flag into a usage error, so a
 // typo exits 2 like every other command-line mistake rather than landing in the
 // exit 1 bucket a script reads as a trackd bug. The flag package writes its own
@@ -181,9 +207,32 @@ func parseSet(fs *flag.FlagSet, args []string) error {
 	case errors.Is(err, flag.ErrHelp):
 		fmt.Fprint(os.Stderr, out.String())
 		return err
-	default:
-		return usagef("%s", err)
 	}
+	if name, ok := strings.CutPrefix(err.Error(), "flag provided but not defined: -"); ok {
+		return unknownFlag(fs, name)
+	}
+	return usagef("%s", err)
+}
+
+// nearMisses are the flags callers type for one that exists under another name.
+var nearMisses = map[string]string{"state": "status", "labels": "label"}
+
+// unknownFlag says what to type instead of a flag the command does not have:
+// the one that was meant, where that is known, or else every flag there is. The
+// list leaves out aliases, and the --url and --token every client command takes.
+func unknownFlag(fs *flag.FlagSet, name string) error {
+	if meant := nearMisses[name]; fs.Lookup(meant) != nil {
+		return usagef("%s has no --%s; did you mean --%s?", fs.Name(), name, meant)
+	}
+	isClient := fs.Lookup("url") != nil && fs.Lookup("token") != nil
+	var names []string
+	fs.VisitAll(func(f *flag.Flag) {
+		if strings.HasPrefix(f.Usage, "alias for ") || isClient && (f.Name == "url" || f.Name == "token") {
+			return
+		}
+		names = append(names, "--"+f.Name)
+	})
+	return usagef("%s has no --%s; its flags are %s", fs.Name(), name, strings.Join(names, " "))
 }
 
 // parseArgs parses flags and pulls out n positional arguments, which may sit
@@ -284,8 +333,18 @@ func labelSet(csv string) (*[]string, error) {
 // (nil), or an explicit clear (a pointer to "").
 func strp(s string) *string { return &s }
 
+const issueHelp = `usage: trackd issue <verb> [flags]  (every flag of a verb: trackd issue <verb> --help)
+  list                     --status --type --label --project --assignee --priority -q --all --columns --json
+  show <key>               --last --json
+  create                   --title --description --status --priority --project --label --parent
+  update <key> [<key>...]  --status --priority --add-label --remove-label --assignee --project --append
+  append <key>             --text or --text-file
+  comment <key>            --body or --body-file, --parent
+  relate <key> <key>       --type --remove
+  events <key>             --limit`
+
 func cmdIssue(args []string) error {
-	if done, err := groupUsage(args, "usage: trackd issue <list|show|get|view|create|update|append|comment|relate|events> [flags]"); done {
+	if done, err := groupUsage(args, issueHelp); done {
 		return err
 	}
 	sub, rest := args[0], args[1:]
@@ -308,8 +367,22 @@ func cmdIssue(args []string) error {
 	case "events":
 		return issueEvents(rest)
 	default:
+		if command := issueVerbMeant[sub]; command != "" {
+			return usagef("unknown issue subcommand %q; use: %s", sub, command)
+		}
 		return usagef("unknown issue subcommand %q", sub)
 	}
+}
+
+// issueVerbMeant maps a verb issue does not have to the command that does it.
+var issueVerbMeant = map[string]string{
+	"state":    "trackd issue update <key> --status <name>",
+	"move":     "trackd issue update <key> --status <name>",
+	"close":    "trackd issue update <key> --status <name>",
+	"edit":     "trackd issue update <key> --status <name>",
+	"label":    "trackd issue update <key> --add-label <name>",
+	"search":   "trackd issue list -q <words>",
+	"comments": "trackd comment list <key>",
 }
 
 func issueList(args []string) error {
@@ -338,7 +411,7 @@ func issueList(args []string) error {
 	limit := fs.Int("limit", 0, "maximum results per page (default 100, max 500)")
 	offset := fs.Int("offset", 0, "skip this many results")
 	all := fs.Bool("all", false, "follow next_offset and print every page, not just the first; sorts by created unless --order-by is given; an issue that leaves the filter mid-walk can shift one neighbour off the page boundary")
-	columns := fs.String("columns", "", "flat output of only these columns, comma-separated from "+strings.Join(issueColumns, ",")+" (default all); not valid with --json")
+	columns := fs.String("columns", "", "flat output of only these columns, comma-separated from "+strings.Join(issueColumns, ",")+" (default "+strings.Join(defaultColumns, ",")+"); not valid with --json")
 	tsv := fs.Bool("tsv", false, "flat tab-separated output for machine reading, no padding; not valid with --json")
 	if err := parseFlags(fs, args, "trackd issue list [flags]"); err != nil {
 		return err
@@ -425,9 +498,15 @@ func issueList(args []string) error {
 func issueShow(args []string) error {
 	fs := flag.NewFlagSet("issue show", flag.ContinueOnError)
 	common := addCommon(fs)
+	last := fs.Int("last", 0, "print only the newest N comments, and how many earlier ones were left out")
+	fs.Bool("comments", false, "changes nothing: the comments are always printed")
 	lead, err := parseArgs(fs, args, 1, "trackd issue show <key> [flags]")
 	if err != nil {
 		return err
+	}
+	trim := setFlags(fs)["last"]
+	if trim && *last < 1 {
+		return usagef("--last must be 1 or more")
 	}
 	key := lead[0]
 	c, err := common.client()
@@ -446,8 +525,16 @@ func issueShow(args []string) error {
 	if err != nil {
 		return err
 	}
+	total := len(comments)
+	if trim && total > *last {
+		comments = comments[total-*last:]
+	}
 	if *common.jsonOut {
-		return printJSON(map[string]any{"issue": issue, "comments": comments, "relations": relations})
+		doc := map[string]any{"issue": issue, "comments": comments, "relations": relations}
+		if trim {
+			doc["comments_total"] = total
+		}
+		return printJSON(doc)
 	}
 	fmt.Printf("%s  %s (%s)  priority %d  version %d\n", issue.Key, issue.Status, issue.StatusType, issue.Priority, issue.Version)
 	fmt.Println(issue.Title)
@@ -472,7 +559,10 @@ func issueShow(args []string) error {
 	}
 	if len(comments) > 0 {
 		fmt.Println()
-		fmt.Printf("Comments (%d):\n", len(comments))
+		fmt.Printf("Comments (%d):\n", total)
+		if left := total - len(comments); left > 0 {
+			fmt.Printf("  earlier comments left out: %d\n", left)
+		}
 		for _, c := range comments {
 			who := c.Actor
 			if who == "" {
@@ -579,9 +669,13 @@ func issueUpdate(args []string) error {
 	}
 	if len(keys) > 1 {
 		for _, k := range keys {
-			if !issueKeyShape.MatchString(k) {
-				return usagef("%q is not an issue key; quote a flag value that has spaces", k)
+			if fullKeyShape.MatchString(k) {
+				continue
 			}
+			if issueKeyShape.MatchString(k) {
+				return usagef("%q is a bare number, and an update of several issues takes full keys; quote a flag value that has spaces", k)
+			}
+			return usagef("%q is not an issue key; quote a flag value that has spaces", k)
 		}
 	}
 	if err := checkEmptyFlags(fs); err != nil {
@@ -784,6 +878,8 @@ func issueAppend(args []string) error {
 	common := addCommon(fs)
 	text := fs.String("text", "", "text to add to the end of the description; use - to read stdin")
 	bodyAlias := fs.String("body", "", "alias for --text")
+	textFile := fs.String("text-file", "", "read the text from this file")
+	bodyFileAlias := fs.String("body-file", "", "alias for --text-file")
 	idempotencyKey := fs.String("idempotency-key", "", "repeat-safe key: a second append with the same key adds nothing")
 	actor := fs.String("actor", "", "actor recorded on the audit trail (default: token name)")
 	lead, err := parseArgs(fs, args, 1, "trackd issue append <key> --text <text>")
@@ -794,12 +890,16 @@ func issueAppend(args []string) error {
 	if err != nil {
 		return err
 	}
-	if raw == "" {
-		return usagef("usage: trackd issue append <key> --text <text>")
-	}
-	body, err := readValue("text", raw)
+	path, err := oneOf("text-file", *textFile, "body-file", *bodyFileAlias)
 	if err != nil {
 		return err
+	}
+	body, err := textValue("text", raw, "text-file", path)
+	if err != nil {
+		return err
+	}
+	if body == "" {
+		return usagef("usage: trackd issue append <key> --text <text>")
 	}
 	cl, err := common.client()
 	if err != nil {
@@ -817,8 +917,9 @@ func issueAppend(args []string) error {
 func issueComment(args []string) error {
 	fs := flag.NewFlagSet("issue comment", flag.ContinueOnError)
 	common := addCommon(fs)
-	bodyFlag := fs.String("body", "", "comment body (required); use - to read stdin")
+	bodyFlag := fs.String("body", "", "comment body (this or --body-file is required); use - to read stdin")
 	textAlias := fs.String("text", "", "alias for --body")
+	bodyFile := fs.String("body-file", "", "read the comment body from this file")
 	parent := fs.Int64("parent", 0, "reply to this comment id")
 	idempotencyKey := fs.String("idempotency-key", "", "repeat-safe key: a second comment with the same key returns the first")
 	actor := fs.String("actor", "", "actor recorded on the comment (default: token name)")
@@ -830,12 +931,12 @@ func issueComment(args []string) error {
 	if err != nil {
 		return err
 	}
-	if raw == "" {
-		return usagef("usage: trackd issue comment <key> --body <text> [flags]")
-	}
-	text, err := readValue("body", raw)
+	text, err := textValue("body", raw, "body-file", *bodyFile)
 	if err != nil {
 		return err
+	}
+	if text == "" {
+		return usagef("usage: trackd issue comment <key> --body <text> [flags]")
 	}
 	cl, err := common.client()
 	if err != nil {
@@ -861,24 +962,31 @@ func issueComment(args []string) error {
 	return nil
 }
 
+const commentHelp = `usage: trackd comment <verb> [flags]  (every flag of a verb: trackd comment <verb> --help)
+  add <key>   --body or --body-file, --parent --idempotency-key  (the same as: trackd issue comment <key>)
+  list <key>  --json
+  edit <id>   --body or --body-file, --idempotency-key`
+
 func cmdComment(args []string) error {
-	if done, err := groupUsage(args, "usage: trackd comment <list|edit> [flags]; to add a comment: trackd issue comment <key> --body <text>"); done {
+	if done, err := groupUsage(args, commentHelp); done {
 		return err
 	}
 	sub, rest := args[0], args[1:]
-	// A bare issue key means "add a comment to this issue": accept it as an
-	// alias for `issue comment` so the natural guess just works. `trackd
-	// comment TSK-1 --body ...` and `trackd issue comment TSK-1 --body ...` are
-	// the same command.
+	// A bare issue key means "add a comment to this issue": accept it, like
+	// `comment add`, as an alias for `issue comment` so the natural guess just
+	// works. `trackd comment TSK-1 --body ...` and `trackd issue comment TSK-1
+	// --body ...` are the same command.
 	if issueKeyShape.MatchString(sub) {
 		return issueComment(args)
 	}
 	switch sub {
+	case "add":
+		return issueComment(rest)
 	case "list":
 		return commentList(rest)
 	case "edit":
 		return commentEdit(rest)
-	case "create", "add", "new", "-":
+	case "create", "new", "-":
 		return usagef("to add a comment use: trackd issue comment <key> --body <text>")
 	default:
 		return usagef("unknown comment subcommand %q; use `trackd comment list <key>`, `trackd comment edit <id>`, or `trackd issue comment <key> --body <text>`", sub)
@@ -920,8 +1028,9 @@ func commentList(args []string) error {
 func commentEdit(args []string) error {
 	fs := flag.NewFlagSet("comment edit", flag.ContinueOnError)
 	common := addCommon(fs)
-	bodyFlag := fs.String("body", "", "replacement body (required); use - to read stdin")
+	bodyFlag := fs.String("body", "", "replacement body (this or --body-file is required); use - to read stdin")
 	textAlias := fs.String("text", "", "alias for --body")
+	bodyFile := fs.String("body-file", "", "read the replacement body from this file")
 	idempotencyKey := fs.String("idempotency-key", "", "repeat-safe key: a second edit with the same key changes nothing")
 	actor := fs.String("actor", "", "actor recorded on the audit trail (default: token name)")
 	lead, err := parseArgs(fs, args, 1, "trackd comment edit <id> --body <text> [flags]")
@@ -936,12 +1045,12 @@ func commentEdit(args []string) error {
 	if err != nil {
 		return err
 	}
-	if raw == "" {
-		return usagef("usage: trackd comment edit <id> --body <text> [flags]")
-	}
-	text, err := readValue("body", raw)
+	text, err := textValue("body", raw, "body-file", *bodyFile)
 	if err != nil {
 		return err
+	}
+	if text == "" {
+		return usagef("usage: trackd comment edit <id> --body <text> [flags]")
 	}
 	cl, err := common.client()
 	if err != nil {
@@ -1722,15 +1831,19 @@ func orDash(s string) string {
 	return s
 }
 
-// issueColumns are the columns the flat list output can show, in the order they
-// appear when none are named.
-var issueColumns = []string{"key", "status", "priority", "project", "assignee", "labels", "title"}
+// issueColumns are the columns the flat list output can show. defaultColumns
+// are the ones it shows, in that order, when none are named: a script reads
+// them by position, so a new column is one to ask for by name.
+var (
+	issueColumns   = []string{"key", "status", "priority", "project", "assignee", "labels", "title", "due", "updated", "parent"}
+	defaultColumns = issueColumns[:7]
+)
 
-// issueColumnList resolves a --columns spec to a validated column order, or all
-// columns when the spec is empty.
+// issueColumnList resolves a --columns spec to a validated column order, or the
+// default columns when the spec is empty.
 func issueColumnList(spec string) ([]string, error) {
 	if strings.TrimSpace(spec) == "" {
-		return issueColumns, nil
+		return defaultColumns, nil
 	}
 	parts := splitCSV(spec)
 	cols := make([]string, 0, len(parts))
@@ -1760,6 +1873,12 @@ func issueColumnValue(i store.Issue, col string) string {
 		return orDash(strings.Join(i.Labels, ","))
 	case "title":
 		return i.Title
+	case "due":
+		return orDash(i.DueDate)
+	case "updated":
+		return orDash(i.UpdatedAt)
+	case "parent":
+		return orDash(i.Parent)
 	}
 	return ""
 }

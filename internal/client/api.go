@@ -285,6 +285,9 @@ func (c *Client) UpdateIssues(updates []IssueBatchUpdate) ([]IssueBatchResult, e
 	if err := c.Do("PATCH", "/api/v1/issues", nil, map[string]any{"updates": items}, &env); err != nil {
 		return nil, err
 	}
+	for i, r := range env.Results {
+		env.Results[i].Error = refusal(r.Code, r.Error)
+	}
 	return env.Results, nil
 }
 
