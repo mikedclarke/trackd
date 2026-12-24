@@ -7,6 +7,12 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- The README says plainly that the one-writer lock does nothing on Windows: a
+  second server or a writing command is not refused there, so run a single
+  trackd process.
+
 ## [0.9.0] - 2026-12-13
 
 Retry safety for appends, comment edits and guarded updates, and a read-only

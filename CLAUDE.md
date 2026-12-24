@@ -64,7 +64,8 @@ changes from a view row or the issue page, plus creating and editing views).
   Commands that only read (`export`, `backup`, `token list`, `setting list|get`)
   open read-only; commands that write (`token add`, `token revoke`,
   `setting set`, `import`, `restore`) take the lock and refuse when a server
-  holds it.
+  holds it. On Windows the lock is a no-op (`internal/store/lock_windows.go`),
+  so nothing is refused there. Run a single trackd process on Windows.
 - Nothing personal ships in the product or its tests: no default label names,
   key prefixes, people or client names from the author's own setup. Fixtures
   use neutral names (`ACME`, `ready`, `blocked`, `Alex`).

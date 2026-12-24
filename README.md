@@ -205,7 +205,9 @@ button.
   `token add`, `token revoke` and `setting set` refuse a path with no database
   (exit 3) rather than creating an empty one. `export`, `backup`, `token list`
   and `setting list|get` open the file read-only, so they are always safe to run
-  against a live database.
+  against a live database. On Windows the lock does nothing, so a second server
+  or a writing command is not refused there. Run a single trackd process on
+  Windows, and stop the server before any command that writes to its database.
 - **A damaged or too-new file is refused.** `serve` runs `PRAGMA quick_check`
   before opening a database read-write and refuses a file that fails it, and an
   older binary refuses a database written by a newer one rather than migrating it
