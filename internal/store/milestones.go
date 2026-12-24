@@ -19,6 +19,9 @@ func (s *Store) CreateMilestone(in MilestoneInput, actor string) (*Milestone, er
 	if err := validDate(in.TargetDate); err != nil {
 		return nil, fmt.Errorf("target date: %w", err)
 	}
+	if err := validText("milestone description", in.Description); err != nil {
+		return nil, err
+	}
 	var out *Milestone
 	err = s.tx(func(tx *sql.Tx) error {
 		projectID, err := optionalProjectID(tx, in.Project)
@@ -67,6 +70,11 @@ func (s *Store) UpdateMilestone(id int64, p MilestonePatch, actor string) (*Mile
 	if p.TargetDate != nil {
 		if err := validDate(*p.TargetDate); err != nil {
 			return nil, fmt.Errorf("target date: %w", err)
+		}
+	}
+	if p.Description != nil {
+		if err := validText("milestone description", *p.Description); err != nil {
+			return nil, err
 		}
 	}
 	var out *Milestone

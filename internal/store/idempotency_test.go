@@ -267,3 +267,45 @@ func TestExportKeepsEventIdempotencyKeys(t *testing.T) {
 		t.Errorf("a repeat sent to the restored database appended again: %q", after.Description)
 	}
 }
+
+// A key on a create or a comment belongs to the writer who used it. Another
+// writer's write under the same key is refused, never answered with the first
+// writer's row as if it had been stored.
+func TestCreateAndCommentKeysBelongToTheirWriter(t *testing.T) {
+	s := openTestStore(t)
+	const want = `idempotency key "daily" was already used by another writer`
+
+	issue, _, err := s.CreateIssue(IssueInput{Title: "From Alex", IdempotencyKey: "daily"}, "Alex")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, created, err := s.CreateIssue(IssueInput{Title: "From Sam", IdempotencyKey: "daily"}, "Sam"); !errors.Is(err, ErrConflict) || !strings.Contains(err.Error(), want) {
+		t.Errorf("create under another writer's key = %+v, created %v, %v; want the conflict", got, created, err)
+	}
+	// Someone else working on the issue does not make the key theirs.
+	if _, err := s.UpdateIssue(issue.Key, IssuePatch{Status: strptr("Todo")}, "Sam"); err != nil {
+		t.Fatal(err)
+	}
+	again, created, err := s.CreateIssue(IssueInput{Title: "Other words", IdempotencyKey: "daily"}, "Alex")
+	if err != nil || created || again.Key != issue.Key || again.Title != "From Alex" {
+		t.Errorf("repeat by the same writer = %+v, created %v, %v; want the stored issue", again, created, err)
+	}
+	if n, err := s.CountIssues(IssueFilter{}); err != nil || n != 1 {
+		t.Errorf("issues = %d, %v, want 1", n, err)
+	}
+
+	comment, _, err := s.AddComment(issue.Key, CommentInput{Body: "from Alex", IdempotencyKey: "daily"}, "Alex")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, created, err := s.AddComment(issue.Key, CommentInput{Body: "from Sam", IdempotencyKey: "daily"}, "Sam"); !errors.Is(err, ErrConflict) || !strings.Contains(err.Error(), want) {
+		t.Errorf("comment under another writer's key = %+v, created %v, %v; want the conflict", got, created, err)
+	}
+	replay, created, err := s.AddComment(issue.Key, CommentInput{Body: "other words", IdempotencyKey: "daily"}, "Alex")
+	if err != nil || created || replay.ID != comment.ID || replay.Body != "from Alex" {
+		t.Errorf("repeat by the same writer = %+v, created %v, %v; want the stored comment", replay, created, err)
+	}
+	if comments, err := s.ListComments(issue.Key); err != nil || len(comments) != 1 {
+		t.Errorf("comments = %+v, %v, want 1", comments, err)
+	}
+}

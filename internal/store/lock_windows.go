@@ -7,6 +7,9 @@ import "os"
 // Windows has no flock. Single-writer safety there rests on SQLite's own
 // locking, so the database lock is a no-op that always succeeds.
 func LockExclusive(path string) (func(), error) {
+	if path == "" {
+		return nil, errNoPath
+	}
 	return func() {}, nil
 }
 

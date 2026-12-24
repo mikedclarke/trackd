@@ -450,3 +450,63 @@ func TestBackupLeavesAnotherRunsTempFile(t *testing.T) {
 		t.Errorf("a snapshot was published: %v", err)
 	}
 }
+
+// A database whose write-ahead log still holds writes is not a snapshot: the
+// copy would take the main file alone and leave those writes behind.
+func TestRestoreRefusesSourceWithLog(t *testing.T) {
+	dir := t.TempDir()
+	s := openTestStore(t)
+	for range 50 {
+		mustCreateIssue(t, s, IssueInput{Title: "in the log"}, "Alex")
+	}
+	// What someone holds after moving a killed server's files aside.
+	aside := filepath.Join(dir, "aside.db")
+	for _, suffix := range []string{"", "-wal"} {
+		b, err := os.ReadFile(s.Path() + suffix)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(aside+suffix, b, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	target := filepath.Join(dir, "restored.db")
+	want := "refusing to restore: " + aside + "-wal holds writes that are not in " + aside +
+		" yet; make a snapshot of it first with: trackd backup --db " + aside + " --to <dir>"
+	if err := Restore(aside, target); err == nil || err.Error() != want {
+		t.Fatalf("restore from a file with a log = %v, want %q", err, want)
+	}
+	if _, err := os.Stat(target); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("a refused restore left %s: %v", target, err)
+	}
+
+	// The way out the message names: a snapshot of it restores in full.
+	src, err := OpenReadOnly(aside)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap, err := src.Backup(filepath.Join(dir, "backups"))
+	src.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := Restore(snap, target); err != nil {
+		t.Fatal(err)
+	}
+	restored, err := Open(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer restored.Close()
+	if n, err := restored.CountIssues(IssueFilter{}); err != nil || n != 50 {
+		t.Errorf("restored issues = %d, %v, want 50", n, err)
+	}
+
+	// An empty log holds nothing, so it does not stand in the way.
+	if err := os.WriteFile(snap+"-wal", nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := Restore(snap, filepath.Join(dir, "again.db")); err != nil {
+		t.Errorf("restore beside an empty log = %v", err)
+	}
+}

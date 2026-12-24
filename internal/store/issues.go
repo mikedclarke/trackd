@@ -12,8 +12,9 @@ import (
 var priorityLabels = []string{"No priority", "Urgent", "High", "Medium", "Low"}
 
 // CreateIssue inserts an issue and returns it. created is false when the input
-// carried an idempotency key that has already been used: the original issue
-// comes back untouched and no event is recorded.
+// carried an idempotency key the same writer has already used: the original
+// issue comes back untouched and no event is recorded. Another writer's key is
+// a conflict, since answering with their issue would drop this one in silence.
 func (s *Store) CreateIssue(in IssueInput, actor string) (*Issue, bool, error) {
 	title, err := validTitle("issue title", in.Title)
 	if err != nil {
@@ -28,6 +29,9 @@ func (s *Store) CreateIssue(in IssueInput, actor string) (*Issue, bool, error) {
 	if err := validText("issue description", in.Description); err != nil {
 		return nil, false, err
 	}
+	if err := validName("assignee", in.Assignee); err != nil {
+		return nil, false, err
+	}
 	statusName := in.Status
 	if statusName == "" {
 		statusName = "Triage"
@@ -36,9 +40,17 @@ func (s *Store) CreateIssue(in IssueInput, actor string) (*Issue, bool, error) {
 	created := true
 	err = s.tx(func(tx *sql.Tx) error {
 		if in.IdempotencyKey != "" {
-			var existing string
-			err := tx.QueryRow("SELECT key FROM issues WHERE idempotency_key = ?", in.IdempotencyKey).Scan(&existing)
+			// The issue row has no creator column; its creation event does.
+			var existing, creator string
+			err := tx.QueryRow(`
+				SELECT i.key, COALESCE((SELECT e.actor FROM events e
+				       WHERE e.entity = 'issue' AND e.entity_id = i.id AND e.action = 'issue.created'), '')
+				FROM issues i WHERE i.idempotency_key = ?`, in.IdempotencyKey,
+			).Scan(&existing, &creator)
 			if err == nil {
+				if creator != actor {
+					return keyOfAnotherWriter(in.IdempotencyKey)
+				}
 				created = false
 				out, err = loadIssue(tx, existing)
 				return err
@@ -110,6 +122,10 @@ func (s *Store) CreateIssue(in IssueInput, actor string) (*Issue, bool, error) {
 	return out, created, nil
 }
 
+func keyOfAnotherWriter(idempotencyKey string) error {
+	return fmt.Errorf("idempotency key %q was already used by another writer: %w", idempotencyKey, ErrConflict)
+}
+
 func (s *Store) GetIssue(key string) (*Issue, error) {
 	var out *Issue
 	err := s.tx(func(tx *sql.Tx) error {
@@ -134,6 +150,11 @@ func (s *Store) UpdateIssue(key string, p IssuePatch, actor string) (*Issue, err
 	}
 	if p.Description != nil {
 		if err := validText("issue description", *p.Description); err != nil {
+			return nil, err
+		}
+	}
+	if p.Assignee != nil {
+		if err := validName("assignee", *p.Assignee); err != nil {
 			return nil, err
 		}
 	}
@@ -323,10 +344,6 @@ func (s *Store) AppendDescription(key string, in AppendInput, actor string) (*Is
 }
 
 func (s *Store) ListIssues(f IssueFilter) ([]Issue, error) {
-	where, args, err := issueWhere(f)
-	if err != nil {
-		return nil, err
-	}
 	order, err := issueOrder(f.OrderBy)
 	if err != nil {
 		return nil, err
@@ -338,10 +355,14 @@ func (s *Store) ListIssues(f IssueFilter) ([]Issue, error) {
 	if limit > 500 {
 		limit = 500
 	}
-	args = append(args, limit, f.Offset)
 
 	out := []Issue{}
 	err = s.tx(func(tx *sql.Tx) error {
+		where, args, err := issueWhere(tx, f)
+		if err != nil {
+			return err
+		}
+		args = append(args, limit, f.Offset)
 		if err := validateIssueFilter(tx, f); err != nil {
 			return err
 		}
@@ -389,12 +410,12 @@ func (s *Store) ListIssues(f IssueFilter) ([]Issue, error) {
 // CountIssues is how many issues the filter matches in all, ignoring its limit
 // and offset, so a caller showing one capped page can say how much is left.
 func (s *Store) CountIssues(f IssueFilter) (int, error) {
-	where, args, err := issueWhere(f)
-	if err != nil {
-		return 0, err
-	}
 	var n int
-	err = s.tx(func(tx *sql.Tx) error {
+	err := s.tx(func(tx *sql.Tx) error {
+		where, args, err := issueWhere(tx, f)
+		if err != nil {
+			return err
+		}
 		if err := validateIssueFilter(tx, f); err != nil {
 			return err
 		}
@@ -405,7 +426,7 @@ func (s *Store) CountIssues(f IssueFilter) (int, error) {
 
 // issueWhere turns a filter into the WHERE clause over issueSelect's aliases
 // and its arguments. The list and the count share it, so they cannot drift.
-func issueWhere(f IssueFilter) (string, []any, error) {
+func issueWhere(tx *sql.Tx, f IssueFilter) (string, []any, error) {
 	where := []string{"1=1"}
 	var args []any
 	switch strings.ToLower(f.Archived) {
@@ -433,7 +454,11 @@ func issueWhere(f IssueFilter) (string, []any, error) {
 		where, args = append(where, "p.slug = ? COLLATE NOCASE"), append(args, f.Project)
 	}
 	if f.Parent != "" {
-		where, args = append(where, "pi.key = ? COLLATE NOCASE"), append(args, f.Parent)
+		parent, err := fullKey(tx, f.Parent)
+		if err != nil {
+			return "", nil, err
+		}
+		where, args = append(where, "pi.key = ? COLLATE NOCASE"), append(args, parent)
 	}
 	if f.Assignee != "" {
 		where, args = append(where, "i.assignee = ? COLLATE NOCASE"), append(args, f.Assignee)
@@ -531,7 +556,11 @@ func validateIssueFilter(tx *sql.Tx, f IssueFilter) error {
 		}
 	}
 	if f.Parent != "" {
-		if err := refExists(tx, "SELECT 1 FROM issues WHERE key = ? COLLATE NOCASE", "parent", f.Parent); err != nil {
+		parent, err := fullKey(tx, f.Parent)
+		if err != nil {
+			return err
+		}
+		if err := refExists(tx, "SELECT 1 FROM issues WHERE key = ? COLLATE NOCASE", "parent", parent); err != nil {
 			return err
 		}
 	}
@@ -556,7 +585,7 @@ func issueOrder(orderBy string) (string, error) {
 		return "i.created_at ASC, i.id ASC", nil
 	case "priority":
 		// Priority 0 means "no priority", which belongs last, not first.
-		return "CASE i.priority WHEN 0 THEN 5 ELSE i.priority END ASC, i.created_at ASC", nil
+		return "CASE i.priority WHEN 0 THEN 5 ELSE i.priority END ASC, i.created_at ASC, i.id ASC", nil
 	default:
 		return "", fmt.Errorf("unknown order_by %q, want updated, created or priority", orderBy)
 	}
@@ -568,11 +597,12 @@ func escapeLike(s string) string {
 	return strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(s)
 }
 
-// AddComment appends a comment. created is false when the idempotency key has
-// already been used on the same issue, in which case the original comment comes
-// back whatever the body: a key names the comment, not the request text. A key
-// already used on another issue is a conflict, since returning that comment
-// would report a write to this issue that never happened.
+// AddComment appends a comment. created is false when the same writer has
+// already used the idempotency key on the same issue, in which case the
+// original comment comes back whatever the body: a key names the comment, not
+// the request text. A key already used on another issue or by another writer is
+// a conflict, since returning that comment would report a write that never
+// happened.
 func (s *Store) AddComment(issueKey string, in CommentInput, actor string) (*Comment, bool, error) {
 	if strings.TrimSpace(in.Body) == "" {
 		return nil, false, errors.New("comment body is required")
@@ -583,6 +613,10 @@ func (s *Store) AddComment(issueKey string, in CommentInput, actor string) (*Com
 	var out *Comment
 	created := true
 	err := s.tx(func(tx *sql.Tx) error {
+		issueKey, err := fullKey(tx, issueKey)
+		if err != nil {
+			return err
+		}
 		if in.IdempotencyKey != "" {
 			var id int64
 			err := tx.QueryRow("SELECT id FROM comments WHERE idempotency_key = ?", in.IdempotencyKey).Scan(&id)
@@ -593,6 +627,9 @@ func (s *Store) AddComment(issueKey string, in CommentInput, actor string) (*Com
 				}
 				if !strings.EqualFold(out.IssueKey, issueKey) {
 					return fmt.Errorf("idempotency key %q was already used on another issue: %w", in.IdempotencyKey, ErrConflict)
+				}
+				if out.Actor != actor {
+					return keyOfAnotherWriter(in.IdempotencyKey)
 				}
 				return nil
 			}
@@ -786,9 +823,6 @@ func (s *Store) AddRelation(issueKey, relatedKey, typ, actor string) error {
 	if !relationTypes[typ] {
 		return fmt.Errorf("unknown relation type %q", typ)
 	}
-	if issueKey == relatedKey {
-		return errors.New("issue cannot relate to itself")
-	}
 	return s.tx(func(tx *sql.Tx) error {
 		issue, err := loadIssue(tx, issueKey)
 		if err != nil {
@@ -797,6 +831,9 @@ func (s *Store) AddRelation(issueKey, relatedKey, typ, actor string) error {
 		related, err := loadIssue(tx, relatedKey)
 		if err != nil {
 			return err
+		}
+		if issue.ID == related.ID {
+			return errors.New("issue cannot relate to itself")
 		}
 		res, err := tx.Exec(
 			"INSERT OR IGNORE INTO issue_relations (issue_id, related_id, type) VALUES (?, ?, ?)",
@@ -866,6 +903,14 @@ func (s *Store) RemoveRelation(issueKey, relatedKey, typ, actor string) (bool, e
 	return removed, nil
 }
 
+const relationsByIssue = `
+	SELECT a.key, b.key, r.type
+	FROM issue_relations r
+	JOIN issues a ON a.id = r.issue_id
+	JOIN issues b ON b.id = r.related_id
+	WHERE r.issue_id = ? OR r.related_id = ?
+	ORDER BY a.key, b.key, r.type`
+
 func (s *Store) ListRelations(issueKey string) ([]Relation, error) {
 	var out []Relation
 	err := s.tx(func(tx *sql.Tx) error {
@@ -873,15 +918,7 @@ func (s *Store) ListRelations(issueKey string) ([]Relation, error) {
 		if err != nil {
 			return err
 		}
-		rows, err := tx.Query(`
-			SELECT a.key, b.key, r.type
-			FROM issue_relations r
-			JOIN issues a ON a.id = r.issue_id
-			JOIN issues b ON b.id = r.related_id
-			WHERE r.issue_id = ? OR r.related_id = ?
-			ORDER BY a.key, b.key, r.type`,
-			issue.ID, issue.ID,
-		)
+		rows, err := tx.Query(relationsByIssue, issue.ID, issue.ID)
 		if err != nil {
 			return err
 		}
@@ -946,6 +983,12 @@ const issueSelect = `
 	LEFT JOIN issues pi ON pi.id = i.parent_id
 	LEFT JOIN milestones m ON m.id = i.milestone_id`
 
+// The two lookups of an issue by its key. Keys match without case.
+const (
+	issueByKey   = issueSelect + " WHERE i.key = ? COLLATE NOCASE"
+	issueIDOfKey = "SELECT id FROM issues WHERE key = ? COLLATE NOCASE"
+)
+
 type rowScanner interface{ Scan(dest ...any) error }
 
 func scanIssue(r rowScanner) (*Issue, error) {
@@ -972,8 +1015,34 @@ func decorateIssue(i *Issue, baseURL string) {
 	}
 }
 
+// fullKey expands a key given as a bare number to one under the configured
+// prefix, so 42 finds TSK-42. Every lookup by key goes through it; any other
+// text is returned as it is.
+func fullKey(tx *sql.Tx, key string) (string, error) {
+	if key == "" || strings.Trim(key, "0123456789") != "" {
+		return key, nil
+	}
+	prefix, err := issuePrefix(tx)
+	if err != nil {
+		return "", err
+	}
+	return prefix + "-" + key, nil
+}
+
+func issuePrefix(tx *sql.Tx) (string, error) {
+	prefix, err := settingTx(tx, "issue_prefix")
+	if prefix == "" {
+		prefix = "TSK"
+	}
+	return prefix, err
+}
+
 func loadIssue(tx *sql.Tx, key string) (*Issue, error) {
-	issue, err := scanIssue(tx.QueryRow(issueSelect+" WHERE i.key = ? COLLATE NOCASE", key))
+	key, err := fullKey(tx, key)
+	if err != nil {
+		return nil, err
+	}
+	issue, err := scanIssue(tx.QueryRow(issueByKey, key))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, fmt.Errorf("issue %s: %w", key, ErrNotFound)
 	}
@@ -1005,12 +1074,9 @@ func statusByName(tx *sql.Tx, name string) (*Status, error) {
 }
 
 func nextIssueKey(tx *sql.Tx) (string, error) {
-	prefix, err := settingTx(tx, "issue_prefix")
+	prefix, err := issuePrefix(tx)
 	if err != nil {
 		return "", err
-	}
-	if prefix == "" {
-		prefix = "TSK"
 	}
 	raw, err := settingTx(tx, "issue_seq")
 	if err != nil {
@@ -1051,8 +1117,12 @@ func optionalIssueID(tx *sql.Tx, key string) (any, error) {
 }
 
 func issueIDByKey(tx *sql.Tx, key string) (int64, error) {
+	key, err := fullKey(tx, key)
+	if err != nil {
+		return 0, err
+	}
 	var id int64
-	err := tx.QueryRow("SELECT id FROM issues WHERE key = ? COLLATE NOCASE", key).Scan(&id)
+	err = tx.QueryRow(issueIDOfKey, key).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, fmt.Errorf("issue %s: %w", key, ErrInvalidRef)
 	}
@@ -1067,6 +1137,10 @@ func issueIDByKey(tx *sql.Tx, key string) (int64, error) {
 func parentIssueID(tx *sql.Tx, issue *Issue, parentKey string) (any, error) {
 	if parentKey == "" {
 		return nil, nil
+	}
+	parentKey, err := fullKey(tx, parentKey)
+	if err != nil {
+		return nil, err
 	}
 	if parentKey == issue.Key {
 		return nil, fmt.Errorf("issue %s cannot be its own parent: %w", issue.Key, ErrInvalidRef)

@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"strings"
 	"testing"
 )
@@ -157,5 +158,32 @@ func TestImportLinearRefusals(t *testing.T) {
 	}
 	if _, err := s.ImportLinearCSV(strings.NewReader(linearFixture), "", false); err == nil {
 		t.Error("import into non-empty database accepted")
+	}
+}
+
+// The name limits hold for what a caller writes. An import loads what the
+// source has, so one long label cannot stop a whole workspace moving in.
+func TestImportsAreExemptFromNameLimits(t *testing.T) {
+	long := strings.Repeat("x", 101)
+	src := openTestStore(t)
+	csv := "ID,Title,Status,Created,Updated,Labels,Assignee\n" +
+		"ACME-1,Imported,Todo,2026-05-13,2026-05-13," + long + "," + long + "\n"
+	if _, err := src.ImportLinearCSV(strings.NewReader(csv), "Alex", false); err != nil {
+		t.Fatalf("CSV import: %v", err)
+	}
+	var dump bytes.Buffer
+	if err := src.ExportDump(&dump); err != nil {
+		t.Fatal(err)
+	}
+	dst := openTestStore(t)
+	if _, err := dst.ImportDump(&dump, false); err != nil {
+		t.Fatalf("dump import: %v", err)
+	}
+	got, err := dst.GetIssue("ACME-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Assignee != long || len(got.Labels) != 1 || got.Labels[0] != long {
+		t.Errorf("imported issue = assignee %q, labels %q, want both in full", got.Assignee, got.Labels)
 	}
 }

@@ -13,6 +13,9 @@ import (
 // CLI command that would migrate the file, cannot run against a live database.
 // The lock file is not the database and is safe to leave behind.
 func LockExclusive(path string) (func(), error) {
+	if path == "" {
+		return nil, errNoPath
+	}
 	f, _, err := lockFile(path + ".lock")
 	if err != nil {
 		return nil, err

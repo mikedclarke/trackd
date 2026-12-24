@@ -44,6 +44,9 @@ func (s *Store) CreateProject(in ProjectInput, actor string) (*Project, error) {
 	if err := validDate(in.TargetDate); err != nil {
 		return nil, fmt.Errorf("target date: %w", err)
 	}
+	if err := validText("project description", in.Description); err != nil {
+		return nil, err
+	}
 	var out *Project
 	err = s.tx(func(tx *sql.Tx) error {
 		if err := projectNameFree(tx, name, 0); err != nil {
@@ -114,6 +117,11 @@ func (s *Store) UpdateProject(slug string, p ProjectPatch, actor string) (*Proje
 			if err := validDate(*d.value); err != nil {
 				return nil, fmt.Errorf("%s: %w", d.field, err)
 			}
+		}
+	}
+	if p.Description != nil {
+		if err := validText("project description", *p.Description); err != nil {
+			return nil, err
 		}
 	}
 	var out *Project
