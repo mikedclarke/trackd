@@ -13,6 +13,14 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   second server or a writing command is not refused there, so run a single
   trackd process.
 
+### Fixed
+
+- `trackd service status` no longer takes any JSON answer at `/healthz` for a
+  healthy trackd. An answer without trackd's own status, version and schema is
+  reported as "answered N without a health report" and exits 6; before, another
+  service on the port answering `{"ok":true}` passed. The fields of its
+  `--json` output are now listed in docs/CLI.md.
+
 ## [0.9.0] - 2026-12-13
 
 Retry safety for appends, comment edits and guarded updates, and a read-only

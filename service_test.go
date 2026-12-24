@@ -293,12 +293,12 @@ func TestServiceStatus(t *testing.T) {
 		if r.URL.Path != "/healthz" || r.Header.Get("Authorization") != "" {
 			t.Errorf("probe %s with auth %q", r.URL.Path, r.Header.Get("Authorization"))
 		}
-		_, _ = w.Write([]byte(`{"status":"ok","version":"9.9.9"}`))
+		_, _ = w.Write([]byte(`{"status":"ok","version":"9.9.9","schema":7}`))
 	}))
 	defer healthy.Close()
 	degraded := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusServiceUnavailable)
-		_, _ = w.Write([]byte(`{"status":"degraded","version":"9.9.9"}`))
+		_, _ = w.Write([]byte(`{"status":"degraded","version":"9.9.9","schema":7}`))
 	}))
 	defer degraded.Close()
 	gone := httptest.NewServer(http.NotFoundHandler())
@@ -307,6 +307,14 @@ func TestServiceStatus(t *testing.T) {
 		_, _ = w.Write([]byte("hello from something else"))
 	}))
 	defer notTrackd.Close()
+	otherJSON := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer otherJSON.Close()
+	otherVersioned := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"status":"ok","version":"1.2.3"}`))
+	}))
+	defer otherVersioned.Close()
 
 	cases := []struct {
 		name     string
@@ -321,6 +329,8 @@ func TestServiceStatus(t *testing.T) {
 		{"loaded but not running", true, waitingPrint, gone.URL, 6, "not running; server unreachable"},
 		{"healthy server, job not loaded", false, "", healthy.URL, 6, "not loaded (run: trackd service start)"},
 		{"something else answers", true, runningPrint, notTrackd.URL, 6, "server answered 200 without a health report (not trackd?)"},
+		{"something else answers JSON", true, runningPrint, otherJSON.URL, 6, "server answered 200 without a health report (not trackd?)"},
+		{"something else answers a status and version", true, runningPrint, otherVersioned.URL, 6, "server answered 200 without a health report (not trackd?)"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -397,11 +407,15 @@ func failedJSON(t *testing.T, args []string) (string, int) {
 func TestFailedCheckPrintsOneJSONDocument(t *testing.T) {
 	degraded := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusServiceUnavailable)
-		_, _ = w.Write([]byte(`{"status":"degraded","version":"9.9.9"}`))
+		_, _ = w.Write([]byte(`{"status":"degraded","version":"9.9.9","schema":7}`))
 	}))
 	defer degraded.Close()
 	gone := httptest.NewServer(http.NotFoundHandler())
 	gone.Close()
+	otherJSON := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer otherJSON.Close()
 
 	cases := []struct {
 		name  string
@@ -411,6 +425,8 @@ func TestFailedCheckPrintsOneJSONDocument(t *testing.T) {
 	}{
 		{"service down", &fakeLaunchd{}, []string{"service", "status", "--json", "--url", gone.URL},
 			func(r map[string]any) bool { return r["loaded"] == false && r["health_error"] != nil }},
+		{"not a health report", &fakeLaunchd{loaded: true, print: runningPrint}, []string{"service", "status", "--json", "--url", otherJSON.URL},
+			func(r map[string]any) bool { return r["health"] == nil && r["health_error"] != nil }},
 		{"launchctl fails", &fakeLaunchd{printErr: "Operation not permitted"}, []string{"service", "status", "--json", "--url", degraded.URL},
 			func(r map[string]any) bool { return r["launchd_error"] != nil && r["health"] != nil }},
 		{"health degraded", nil, []string{"health", "--json", "--url", degraded.URL, "--token", "td_test"},

@@ -222,6 +222,9 @@ func serviceStatus(job launchdJob, url string, jsonOut bool) error {
 	// /healthz needs no token, and one attempt is the honest probe: a status
 	// check that retried would hide a server that is flapping.
 	health, code, herr := client.New(url, "").Health()
+	if herr == nil && !isHealthReport(health) {
+		herr = errors.New("the answer is not a trackd health report")
+	}
 	if herr != nil {
 		r.HealthError = herr.Error()
 	} else {
@@ -241,6 +244,15 @@ func serviceStatus(job launchdJob, url string, jsonOut bool) error {
 		return &reportedError{&client.APIError{Status: 503, Code: "service_down", Message: job.label + " is not running and healthy"}}
 	}
 	return nil
+}
+
+// isHealthReport tells trackd's /healthz answer from another service's JSON on
+// the same port: every trackd release sends these three fields.
+func isHealthReport(health map[string]any) bool {
+	status, _ := health["status"].(string)
+	version, _ := health["version"].(string)
+	_, hasSchema := health["schema"].(float64)
+	return status != "" && version != "" && hasSchema
 }
 
 func statusLine(r statusReport, healthCode int, herr error) string {
@@ -272,11 +284,7 @@ func statusLine(r statusReport, healthCode int, herr error) string {
 	case herr != nil:
 		server = "server probe failed at " + r.URL + ": " + r.HealthError
 	default:
-		status, _ := r.Health["status"].(string)
-		if status == "" {
-			status = fmt.Sprintf("answering %d", healthCode)
-		}
-		server = fmt.Sprintf("server %s, version %s at %s", status, healthField(r.Health, "version"), r.URL)
+		server = fmt.Sprintf("server %s, version %s at %s", healthField(r.Health, "status"), healthField(r.Health, "version"), r.URL)
 	}
 	return fmt.Sprintf("%s: %s; %s", r.Label, job, server)
 }

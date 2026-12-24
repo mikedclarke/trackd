@@ -223,7 +223,7 @@ the command exits 2. On any other platform it exits 1 and points at systemd.
 
 | Subcommand | Does | Flags |
 |---|---|---|
-| `status` | one line: launchd state, pid and runs, then a `/healthz` probe (no token, one attempt). Exits 0 when the job is running and the server answers ok, 6 otherwise | `--url` (default `$TRACKD_URL`, then `http://127.0.0.1:8484`), `--json` |
+| `status` | one line: launchd state, pid and runs, then a `/healthz` probe (no token, one attempt). Exits 0 when the job is running and the server answers ok, 6 otherwise. An answer that is not a trackd health report counts as not healthy. `--json` prints `label`, `plist`, `plist_exists`, `loaded` and `url` always; `state`, `pid`, `runs` and `last_exit_reason` when launchd gives them; `launchd_error` when launchd could not be read; and either `health` (the server's report) or `health_error` (why there is none) | `--url` (default `$TRACKD_URL`, then `http://127.0.0.1:8484`), `--json` |
 | `start` | loads the plist when the job is not loaded, kicks it when it is loaded but idle, does nothing when it is running | |
 | `stop` | unloads the job (`launchctl bootout`); the plist stays | |
 | `restart` | `launchctl kickstart -k`; a job that is not loaded is started instead | |
