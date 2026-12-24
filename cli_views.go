@@ -372,7 +372,7 @@ func viewCreate(args []string) error {
 	fs := flag.NewFlagSet("view create", flag.ContinueOnError)
 	common := addCommon(fs)
 	filterFlags := addViewFilterFlags(fs)
-	description := fs.String("description", "", "what the view is for")
+	description := fs.String("description", "", "what the view is for; use - to read stdin")
 	private := fs.Bool("private", false, "only the creating token and admins see the view (default: shared with everyone)")
 	var quick stringSlice
 	fs.Var(&quick, "quick", "quick action button, \"Name: status=..., priority=..., add=label, remove=label\" (repeatable, up to 4)")
@@ -392,7 +392,11 @@ func viewCreate(args []string) error {
 	if err != nil {
 		return err
 	}
-	in := client.ViewCreate{Name: lead[0], Description: *description, Filter: filter, QuickActions: actions, Actor: *actor}
+	desc, err := readValue("description", *description)
+	if err != nil {
+		return err
+	}
+	in := client.ViewCreate{Name: lead[0], Description: desc, Filter: filter, QuickActions: actions, Actor: *actor}
 	if *private {
 		shared := false
 		in.Shared = &shared
@@ -418,7 +422,7 @@ func viewUpdate(args []string) error {
 	filterFlags := addViewFilterFlags(fs)
 	clears := addViewClearFlags(fs)
 	rename := fs.String("rename", "", "new name")
-	description := fs.String("description", "", "new description")
+	description := fs.String("description", "", "new description; use - to read stdin")
 	clearDescription := clearFlag(fs, "description", "description")
 	shared := fs.Bool("shared", false, "share the view with every token")
 	private := fs.Bool("private", false, "hide the view from tokens other than the owner and admins")
@@ -439,6 +443,10 @@ func viewUpdate(args []string) error {
 	}
 	if len(quick) > 0 && *clearQuick {
 		return usagef("--quick and --clear-quick do the same job; pick one")
+	}
+	desc, err := readValue("description", *description)
+	if err != nil {
+		return err
 	}
 	cl, err := common.client()
 	if err != nil {
@@ -463,7 +471,7 @@ func viewUpdate(args []string) error {
 		patch.Name = strp(*rename)
 	}
 	if set["description"] {
-		patch.Description = strp(*description)
+		patch.Description = strp(desc)
 	}
 	if *clearDescription {
 		patch.Description = strp("")

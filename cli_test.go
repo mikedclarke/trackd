@@ -422,7 +422,7 @@ func TestCommentKeyRoutesToAdd(t *testing.T) {
 }
 
 // --idempotency-key on an append and on a comment edit reaches the request
-// body, and is left out of it when the flag is not given.
+// body; without the flag the client sends a key of its own making.
 func TestAppendAndCommentEditIdempotencyKeyFlag(t *testing.T) {
 	var got map[string]any
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -442,16 +442,16 @@ func TestAppendAndCommentEditIdempotencyKeyFlag(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		run  func() error
-		want any
+		want string // "" is a generated key
 	}{
 		{"append with a key", func() error {
 			return issueAppend([]string{"TSK-1", "--text", "notes", "--idempotency-key", "append-1"})
 		}, "append-1"},
-		{"append without", func() error { return issueAppend([]string{"TSK-1", "--text", "notes"}) }, nil},
+		{"append without", func() error { return issueAppend([]string{"TSK-1", "--text", "notes"}) }, ""},
 		{"comment edit with a key", func() error {
 			return cmdComment([]string{"edit", "7", "--body", "revised", "--idempotency-key", "edit-1"})
 		}, "edit-1"},
-		{"comment edit without", func() error { return cmdComment([]string{"edit", "7", "--body", "revised"}) }, nil},
+		{"comment edit without", func() error { return cmdComment([]string{"edit", "7", "--body", "revised"}) }, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			captureStdout(t, func() {
@@ -459,8 +459,12 @@ func TestAppendAndCommentEditIdempotencyKeyFlag(t *testing.T) {
 					t.Errorf("command = %v", err)
 				}
 			})
-			if got["idempotency_key"] != tc.want {
-				t.Errorf("idempotency_key in the body = %v, want %v", got["idempotency_key"], tc.want)
+			key, _ := got["idempotency_key"].(string)
+			if tc.want == "" && !strings.HasPrefix(key, "auto-") {
+				t.Errorf("idempotency_key in the body = %q, want a generated one", key)
+			}
+			if tc.want != "" && key != tc.want {
+				t.Errorf("idempotency_key in the body = %q, want %q", key, tc.want)
 			}
 		})
 	}
@@ -1151,7 +1155,6 @@ func TestIssueUpdateManyKeys(t *testing.T) {
 
 	paths = nil
 	for _, args := range [][]string{
-		{"ACME-1", "ACME-2", "--append", "note"},
 		{"ACME-1", "ACME-2", "--status", "Done", "--expected-version", "3"},
 		{"ACME-1", "ACME-2"},
 		{"--status", "Done"},
@@ -1228,5 +1231,329 @@ func TestEventsKeyFlag(t *testing.T) {
 	})
 	if strings.Join(got, ",") != "ACME-1,ACME-2" {
 		t.Errorf("events --key sent key=%v", got)
+	}
+}
+
+// stubAPI serves h as the server the client commands talk to.
+func stubAPI(t *testing.T, h http.HandlerFunc) {
+	t.Helper()
+	ts := httptest.NewServer(h)
+	t.Cleanup(ts.Close)
+	t.Setenv("TRACKD_URL", ts.URL)
+	t.Setenv("TRACKD_TOKEN", "td_test")
+}
+
+// apiRequest is one request a recording stub received.
+type apiRequest struct {
+	route string
+	body  map[string]any
+}
+
+// recordAPI answers every request with status and reply, and records what was
+// sent.
+func recordAPI(t *testing.T, status int, reply any) *[]apiRequest {
+	t.Helper()
+	var sent []apiRequest
+	stubAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		req := apiRequest{route: r.Method + " " + r.URL.Path}
+		if r.Method != http.MethodGet {
+			if err := json.NewDecoder(r.Body).Decode(&req.body); err != nil {
+				t.Errorf("%s body: %v", req.route, err)
+			}
+		}
+		sent = append(sent, req)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		if err := json.NewEncoder(w).Encode(reply); err != nil {
+			t.Errorf("writing response: %v", err)
+		}
+	})
+	return &sent
+}
+
+// A key that was already used on the issue adds nothing, and the command says
+// so instead of claiming the write; --json carries it as "created".
+func TestReplayedKeySaysNothingWasWritten(t *testing.T) {
+	comment := []string{"issue", "comment", "TSK-1", "--body", "hello", "--idempotency-key", "daily"}
+	create := []string{"issue", "create", "--title", "new", "--idempotency-key", "daily"}
+	reply := map[string]any{"id": 7, "key": "TSK-1", "issue_key": "TSK-1", "status": "Triage", "actor": "alex"}
+	for _, tc := range []struct {
+		name    string
+		args    []string
+		status  int
+		want    string
+		created bool
+	}{
+		{"comment added", comment, 201, "comment 7 added to TSK-1 as alex\n", true},
+		{"comment replayed", comment, 200, "comment 7 already exists under this key on TSK-1; nothing was added\n", false},
+		{"issue created", create, 201, "TSK-1 created (Triage)\n", true},
+		{"issue replayed", create, 200, "issue TSK-1 already exists under this key; nothing was created\n", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			recordAPI(t, tc.status, reply)
+			var err error
+			if out := captureStdout(t, func() { err = run(tc.args) }); err != nil || out != tc.want {
+				t.Errorf("printed %q, %v; want %q", out, err, tc.want)
+			}
+			out := captureStdout(t, func() { err = run(append(tc.args, "--json")) })
+			var got map[string]any
+			if jsonErr := json.Unmarshal([]byte(out), &got); err != nil || jsonErr != nil {
+				t.Fatalf("--json printed %q, %v, %v", out, err, jsonErr)
+			}
+			if got["created"] != tc.created || got["id"] != float64(7) {
+				t.Errorf("--json = %v, want created %v beside the record's own fields", got, tc.created)
+			}
+		})
+	}
+}
+
+// A replay answered to a retry is the command's own first attempt, whose reply
+// was lost, so the write is reported as made.
+func TestReplayOnARetryIsTheCommandsOwnWrite(t *testing.T) {
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"issue", "comment", "TSK-1", "--body", "hello", "--idempotency-key", "daily"}, "comment 7 added to TSK-1 as alex\n"},
+		{[]string{"issue", "create", "--title", "new", "--idempotency-key", "daily"}, "TSK-1 created (Triage)\n"},
+	} {
+		calls := 0
+		stubAPI(t, func(w http.ResponseWriter, r *http.Request) {
+			if calls++; calls == 1 {
+				conn, _, err := w.(http.Hijacker).Hijack()
+				if err != nil {
+					t.Errorf("hijack: %v", err)
+					return
+				}
+				_ = conn.Close() // the lost reply
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": 7, "key": "TSK-1", "issue_key": "TSK-1", "status": "Triage", "actor": "alex"})
+		})
+		var err error
+		out := captureStdout(t, func() { err = run(tc.args) })
+		if err != nil || out != tc.want || calls != 2 {
+			t.Errorf("%v printed %q, %v over %d attempts; want %q over 2", tc.args, out, err, calls, tc.want)
+		}
+	}
+}
+
+// A key another writer has used is a conflict: exit 5, with the server's words.
+func TestCommentUnderAnotherWritersKeyExitsFive(t *testing.T) {
+	const message = `idempotency key "daily" was already used by another writer`
+	recordAPI(t, 409, map[string]any{"error": message, "code": "conflict"})
+	var err error
+	out := captureStdout(t, func() {
+		err = run([]string{"issue", "comment", "TSK-1", "--body", "hello", "--idempotency-key", "daily"})
+	})
+	if exitCode(err) != 5 || !strings.Contains(err.Error(), message) || out != "" {
+		t.Errorf("comment = %v (exit %d), printed %q; want exit 5 with the server's message", err, exitCode(err), out)
+	}
+}
+
+// --append travels in the one PATCH with everything else the command was
+// given, so the version guard covers it and the update applies all or nothing.
+func TestIssueUpdateAppendIsOnePatch(t *testing.T) {
+	reply := map[string]any{"key": "TSK-1", "status": "Done", "version": 4}
+	sent := recordAPI(t, 200, reply)
+	var err error
+	captureStdout(t, func() {
+		err = run([]string{"issue", "update", "TSK-1", "--append", "a note", "--expected-version", "3", "--status", "Done"})
+	})
+	if err != nil || len(*sent) != 1 || (*sent)[0].route != "PATCH /api/v1/issues/TSK-1" {
+		t.Fatalf("sent %+v, %v; want one PATCH", *sent, err)
+	}
+	body := (*sent)[0].body
+	if body["append_description"] != "a note" || body["expected_version"] != float64(3) || body["status"] != "Done" {
+		t.Errorf("body = %v", body)
+	}
+	if _, ok := body["description"]; ok {
+		t.Errorf("an append sent a description to replace: %v", body)
+	}
+
+	// An append is an update on its own, and - reads it from stdin.
+	sent = recordAPI(t, 200, reply)
+	withStdin(t, "piped note\n", func() {
+		captureStdout(t, func() { err = run([]string{"issue", "update", "TSK-1", "--append", "-"}) })
+	})
+	if err != nil || len(*sent) != 1 || (*sent)[0].body["append_description"] != "piped note\n" {
+		t.Errorf("--append - sent %+v, %v", *sent, err)
+	}
+}
+
+// An append guarded by a stale version is the server's conflict, and nothing
+// else is sent that could have written the text anyway.
+func TestIssueUpdateAppendAtAStaleVersionExitsFive(t *testing.T) {
+	sent := recordAPI(t, 409, map[string]any{"error": "issue TSK-1 is at version 4, not 3: version conflict", "code": "version_conflict"})
+	var err error
+	captureStdout(t, func() {
+		err = run([]string{"issue", "update", "TSK-1", "--append", "a note", "--expected-version", "3"})
+	})
+	if exitCode(err) != 5 || len(*sent) != 1 || (*sent)[0].route != "PATCH /api/v1/issues/TSK-1" ||
+		(*sent)[0].body["expected_version"] != float64(3) {
+		t.Errorf("exit %d (%v), sent %+v; want exit 5 after one guarded PATCH", exitCode(err), err, *sent)
+	}
+}
+
+// With several keys, every batch item carries the append.
+func TestIssueUpdateAppendToManyKeys(t *testing.T) {
+	sent := recordAPI(t, 200, map[string]any{"results": []any{
+		map[string]any{"key": "ACME-1", "ok": true, "issue": map[string]any{"key": "ACME-1"}},
+		map[string]any{"key": "ACME-2", "ok": true, "issue": map[string]any{"key": "ACME-2"}},
+	}})
+	var err error
+	captureStdout(t, func() { err = run([]string{"issue", "update", "ACME-1", "ACME-2", "--append", "a note"}) })
+	if err != nil || len(*sent) != 1 || (*sent)[0].route != "PATCH /api/v1/issues" {
+		t.Fatalf("sent %+v, %v; want one batch PATCH", *sent, err)
+	}
+	updates, _ := (*sent)[0].body["updates"].([]any)
+	if len(updates) != 2 {
+		t.Fatalf("batch = %v, want two items", updates)
+	}
+	for _, u := range updates {
+		if item, _ := u.(map[string]any); item["append_description"] != "a note" {
+			t.Errorf("batch item = %v, want the append on it", item)
+		}
+	}
+}
+
+// --labels replaces the whole set, so a value naming no label would empty it.
+// Two unset shell variables joined by a comma look exactly like that.
+func TestLabelsNamingNoneIsAUsageError(t *testing.T) {
+	const want = "--labels was given an empty value; use --clear-labels to clear the field"
+	for _, args := range [][]string{
+		{"issue", "update", "TSK-1", "--labels", ","},
+		{"issue", "update", "TSK-1", "--labels", " , "},
+		{"project", "update", "acme", "--labels", ","},
+	} {
+		sent := recordAPI(t, 200, map[string]any{"key": "TSK-1", "slug": "acme"})
+		var err error
+		captureStdout(t, func() { err = run(args) })
+		if exitCode(err) != 2 || err.Error() != want {
+			t.Errorf("%v = %v (exit %d), want %q", args, err, exitCode(err), want)
+		}
+		if len(*sent) != 0 {
+			t.Errorf("%v still sent %+v", args, *sent)
+		}
+	}
+}
+
+// --description - is standard input on the milestone and view commands too,
+// and empty input is refused before anything is sent.
+func TestDescriptionDashReadsStdinOnMilestonesAndViews(t *testing.T) {
+	for _, args := range [][]string{
+		{"milestone", "create", "--project", "acme", "--name", "Beta", "--description", "-"},
+		{"milestone", "update", "1", "--description", "-"},
+		{"view", "create", "queue", "--label", "ready", "--description", "-"},
+		{"view", "update", "queue", "--description", "-"},
+	} {
+		t.Run(args[0]+" "+args[1], func(t *testing.T) {
+			reply := map[string]any{"id": 1, "name": "queue", "filter": map[string]any{"labels": []string{"ready"}}}
+			sent := recordAPI(t, 200, reply)
+			var err error
+			withStdin(t, "what it is for\n", func() {
+				captureStdout(t, func() { err = run(args) })
+			})
+			if err != nil || len(*sent) == 0 {
+				t.Fatalf("sent %+v, %v", *sent, err)
+			}
+			if got := (*sent)[len(*sent)-1].body["description"]; got != "what it is for\n" {
+				t.Errorf("description = %q, want the piped text", got)
+			}
+
+			sent = recordAPI(t, 200, reply)
+			withStdin(t, "", func() {
+				captureStdout(t, func() { err = run(args) })
+			})
+			if exitCode(err) != 2 || len(*sent) != 0 {
+				t.Errorf("empty stdin = %v (exit %d), sent %+v; want a usage error and no request", err, exitCode(err), *sent)
+			}
+
+			if help := helpText(t, args[0], args[1]); !strings.Contains(help, "use - to read stdin") {
+				t.Error("--help does not say that --description - reads stdin")
+			}
+		})
+	}
+}
+
+// helpText is what a command prints for --help, which goes to stderr.
+func helpText(t *testing.T, cmd ...string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "stderr")
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	saved := os.Stderr
+	os.Stderr = f
+	err = run(append(cmd, "--help"))
+	os.Stderr = saved
+	f.Close()
+	if !errors.Is(err, flag.ErrHelp) {
+		t.Errorf("%v --help = %v, want flag.ErrHelp", cmd, err)
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+// longTitle is over the 70 characters the table cuts a title at.
+const longTitle = "Move the nightly export to the new bucket and check that every old copy still opens"
+
+// Under --tsv a cell is the whole value on one line: a program reads it, so
+// nothing is cut, and a tab or a line break cannot add a column or a record.
+func TestTSVCellsAreWholeAndSingleLine(t *testing.T) {
+	recordAPI(t, 200, map[string]any{"issues": []any{
+		map[string]any{"key": "ACME-1", "title": longTitle},
+		map[string]any{"key": "ACME-2", "title": "one\ttwo\nthree\r\nfour"},
+	}})
+	var err error
+	out := captureStdout(t, func() { err = run([]string{"issue", "list", "--tsv", "--columns", "key,title"}) })
+	if want := "ACME-1\t" + longTitle + "\nACME-2\tone two three four\n"; err != nil || out != want {
+		t.Errorf("--tsv printed %q, %v; want %q", out, err, want)
+	}
+}
+
+// The tables are for a person: their titles stay cut at 70 characters.
+func TestIssueListTablesCutLongTitles(t *testing.T) {
+	recordAPI(t, 200, map[string]any{"issues": []any{
+		map[string]any{"key": "ACME-1", "status": "Todo", "priority": 2, "project": "app", "assignee": "alex", "labels": []string{"ready"}, "title": longTitle},
+		map[string]any{"key": "ACME-2", "status": "Done", "title": "Short"},
+	}})
+	const cut = "Move the nightly export to the new bucket and check that every old co…"
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"issue", "list"}, "KEY     STATUS  PRI  PROJECT  ASSIGNEE  LABELS  TITLE\n" +
+			"ACME-1  Todo    2    app      alex      ready   " + cut + "\n" +
+			"ACME-2  Done    0                               Short\n"},
+		{[]string{"issue", "list", "--columns", "key,project,title"}, "KEY     PROJECT  TITLE\n" +
+			"ACME-1  app      " + cut + "\n" +
+			"ACME-2  -        Short\n"},
+	} {
+		var err error
+		if out := captureStdout(t, func() { err = run(tc.args) }); err != nil || out != tc.want {
+			t.Errorf("%v printed, %v:\n%s\nwant:\n%s", tc.args, err, out, tc.want)
+		}
+	}
+}
+
+// The --all help says what a walk over changing issues can miss.
+func TestAllHelpPromisesNoMoreThanItDoes(t *testing.T) {
+	help := helpText(t, "issue", "list")
+	for _, want := range []string{
+		"sorts by created unless --order-by is given",
+		"an issue that leaves the filter mid-walk can shift one neighbour off the page boundary",
+	} {
+		if !strings.Contains(help, want) {
+			t.Errorf("issue list --help does not say %q", want)
+		}
+	}
+	if strings.Contains(help, "skipped") {
+		t.Error("issue list --help still claims nothing is skipped")
 	}
 }

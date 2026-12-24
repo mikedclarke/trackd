@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -256,14 +257,15 @@ func TestGivesUpAfterFourAttempts(t *testing.T) {
 	}
 }
 
-func TestCreateWithoutIdempotencyKeyIsNeverRetried(t *testing.T) {
+// The server takes no idempotency key on a project, so a repeat could create a
+// second one: one attempt is all it gets.
+func TestCreateTheServerTakesNoKeyOnIsNeverRetried(t *testing.T) {
 	var calls atomic.Int32
 	c := serve(t, func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
 		writeJSON(t, w, 503, map[string]any{"error": "database is busy", "code": "busy"})
 	})
-	// A repeat could create a second issue, so one attempt is all it gets.
-	if _, err := fast(c).CreateIssue(IssueCreate{Title: "no key"}); err == nil {
+	if _, err := fast(c).CreateProject(ProjectCreate{Name: "Cutover"}); err == nil {
 		t.Fatal("want an error")
 	}
 	if got := calls.Load(); got != 1 {
@@ -288,7 +290,7 @@ func TestCreateWithIdempotencyKeyIsRetried(t *testing.T) {
 		}
 		writeJSON(t, w, 200, map[string]any{"key": "TSK-2"})
 	})
-	issue, err := fast(c).CreateIssue(IssueCreate{Title: "keyed", IdempotencyKey: "abc123"})
+	issue, _, err := fast(c).CreateIssue(IssueCreate{Title: "keyed", IdempotencyKey: "abc123"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -300,18 +302,68 @@ func TestCreateWithIdempotencyKeyIsRetried(t *testing.T) {
 	}
 }
 
-func TestAppendIsNeverRetried(t *testing.T) {
-	var calls atomic.Int32
-	c := serve(t, func(w http.ResponseWriter, r *http.Request) {
-		calls.Add(1)
-		writeJSON(t, w, 503, map[string]any{"error": "database is busy", "code": "busy"})
-	})
-	// Repeating an append would write the text twice.
-	if _, err := fast(c).AppendDescription("TSK-1", DescriptionAppend{Text: "more", Actor: "pm"}); err == nil {
-		t.Fatal("want an error")
-	}
-	if got := calls.Load(); got != 1 {
-		t.Errorf("attempts = %d, want 1", got)
+// Every write the server accepts an idempotency key on is given one when the
+// caller set none, so a lost reply can be retried without doing the write
+// twice. One call keeps its key across its attempts; the next call gets another.
+func TestUnkeyedWritesAreGivenAKeyAndRetried(t *testing.T) {
+	version := int64(3)
+	for _, tc := range []struct {
+		name  string
+		write func(*Client) error
+	}{
+		{"create", func(c *Client) error {
+			_, _, err := c.CreateIssue(IssueCreate{Title: "new"})
+			return err
+		}},
+		{"comment", func(c *Client) error {
+			_, _, err := c.AddComment("TSK-1", CommentCreate{Body: "hello"})
+			return err
+		}},
+		{"append", func(c *Client) error {
+			_, err := c.AppendDescription("TSK-1", DescriptionAppend{Text: "more"})
+			return err
+		}},
+		{"comment edit", func(c *Client) error {
+			_, err := c.UpdateComment(7, CommentEdit{Body: "revised"})
+			return err
+		}},
+		{"update", func(c *Client) error {
+			_, err := c.UpdateIssue("TSK-1", IssuePatch{Status: strp("Done")})
+			return err
+		}},
+		{"guarded update", func(c *Client) error {
+			_, err := c.UpdateIssue("TSK-1", IssuePatch{Status: strp("Done"), ExpectedVersion: &version})
+			return err
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var keys []string
+			c := fast(serve(t, func(w http.ResponseWriter, r *http.Request) {
+				var got map[string]any
+				if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
+					t.Errorf("body: %v", err)
+				}
+				key, _ := got["idempotency_key"].(string)
+				keys = append(keys, key)
+				if len(keys) == 1 {
+					writeJSON(t, w, 503, map[string]any{"error": "database is busy", "code": "busy"})
+					return
+				}
+				writeJSON(t, w, 200, map[string]any{"key": "TSK-1"})
+			}))
+			if err := tc.write(c); err != nil {
+				t.Fatalf("write = %v (keys by attempt %q)", err, keys)
+			}
+			if len(keys) != 2 || keys[0] == "" || keys[1] != keys[0] {
+				t.Fatalf("keys by attempt = %q, want one generated key on both", keys)
+			}
+			if err := tc.write(c); err != nil {
+				t.Fatal(err)
+			}
+			if keys[2] == "" || keys[2] == keys[0] {
+				t.Errorf("second call's key = %q, want a fresh one (first was %q)", keys[2], keys[0])
+			}
+		})
 	}
 }
 
@@ -339,9 +391,9 @@ func TestKeyedAppendIsRetried(t *testing.T) {
 	}
 }
 
-// An update guarded by an expected version is the one PATCH that is not safe
-// to send twice, so the client gives it a key and sends the same key on every
-// attempt. The server answers the repeat as the success the first attempt was.
+// An update is given a key and sends the same key on every attempt, so the
+// server answers the repeat as the success the first attempt was: not a version
+// conflict, and not a second write over what someone else changed in between.
 func TestUpdateWithExpectedVersionKeepsOneKeyAcrossAttempts(t *testing.T) {
 	var keys []any
 	c := serve(t, func(w http.ResponseWriter, r *http.Request) {
@@ -384,17 +436,7 @@ func TestUpdateWithExpectedVersionKeepsOneKeyAcrossAttempts(t *testing.T) {
 		t.Errorf("second call's key = %q, want a fresh one (first was %q)", second, first)
 	}
 
-	// Without an expected version a PATCH names the values it sets and is safe
-	// to repeat as it is, so it carries no key.
-	keys = []any{"skip the 503"}
-	if _, err := fast(c).UpdateIssue("TSK-1", IssuePatch{Status: strp("Done")}); err != nil {
-		t.Fatal(err)
-	}
-	if keys[1] != nil {
-		t.Errorf("unguarded update sent idempotency_key %v", keys[1])
-	}
-
-	// A batch keys each guarded item, and only those.
+	// A batch gives each item a key of its own, guarded or not.
 	var batch map[string]any
 	c = serve(t, func(w http.ResponseWriter, r *http.Request) {
 		if err := json.NewDecoder(r.Body).Decode(&batch); err != nil {
@@ -414,11 +456,91 @@ func TestUpdateWithExpectedVersionKeepsOneKeyAcrossAttempts(t *testing.T) {
 	}
 	guarded, _ := items[0].(map[string]any)
 	plain, _ := items[1].(map[string]any)
-	if key, _ := guarded["idempotency_key"].(string); key == "" {
-		t.Errorf("guarded batch item carries no key: %v", guarded)
+	guardedKey, _ := guarded["idempotency_key"].(string)
+	plainKey, _ := plain["idempotency_key"].(string)
+	if guardedKey == "" || plainKey == "" || guardedKey == plainKey {
+		t.Errorf("batch item keys = %q and %q, want one each", guardedKey, plainKey)
 	}
-	if _, ok := plain["idempotency_key"]; ok {
-		t.Errorf("unguarded batch item carries a key: %v", plain)
+}
+
+// cutReply answers with half a body and closes the connection.
+func cutReply(t *testing.T, w http.ResponseWriter) {
+	t.Helper()
+	const body = `{"key":"TSK-1","id":7}`
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+	if _, err := io.WriteString(w, body[:len(body)/2]); err != nil {
+		t.Errorf("writing half a body: %v", err)
+	}
+}
+
+// A reply cut part-way is a lost reply: it is retried like one that never
+// started, and reported as a transport failure when every attempt is cut.
+func TestReplyCutPartWayIsRetried(t *testing.T) {
+	version := int64(3)
+	for _, tc := range []struct {
+		name string
+		call func(*Client) error
+	}{
+		{"keyed comment", func(c *Client) error {
+			_, _, err := c.AddComment("TSK-1", CommentCreate{Body: "hello", IdempotencyKey: "comment-1"})
+			return err
+		}},
+		{"guarded update", func(c *Client) error {
+			_, err := c.UpdateIssue("TSK-1", IssuePatch{Status: strp("Done"), ExpectedVersion: &version})
+			return err
+		}},
+		{"plain read", func(c *Client) error {
+			_, err := c.GetIssue("TSK-1")
+			return err
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			cuts := int32(1)
+			c := fast(serve(t, func(w http.ResponseWriter, r *http.Request) {
+				if calls.Add(1) <= cuts {
+					cutReply(t, w)
+					return
+				}
+				writeJSON(t, w, 200, map[string]any{"key": "TSK-1", "id": 7})
+			}))
+			if err := tc.call(c); err != nil {
+				t.Errorf("one cut reply = %v, want the second attempt's success", err)
+			}
+			if got := calls.Load(); got != 2 {
+				t.Errorf("attempts = %d, want 2", got)
+			}
+
+			calls.Store(0)
+			cuts = 4
+			err := tc.call(c)
+			var transport *TransportError
+			if !errors.As(err, &transport) || !errors.Is(err, io.ErrUnexpectedEOF) {
+				t.Errorf("every reply cut = %v, want a *TransportError", err)
+			}
+			if got := calls.Load(); got != 4 {
+				t.Errorf("attempts = %d, want 4", got)
+			}
+		})
+	}
+}
+
+// A whole reply that is not the JSON it should be is a fault, not a lost
+// reply: asking again would get the same answer.
+func TestMalformedReplyIsNotRetried(t *testing.T) {
+	var calls atomic.Int32
+	c := fast(serve(t, func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		_, _ = io.WriteString(w, "<html>hello</html>")
+	}))
+	_, err := c.GetIssue("TSK-1")
+	var transport *TransportError
+	if err == nil || errors.As(err, &transport) {
+		t.Errorf("malformed reply = %v, want a plain error", err)
+	}
+	if got := calls.Load(); got != 1 {
+		t.Errorf("attempts = %d, want 1", got)
 	}
 }
 
@@ -517,9 +639,6 @@ func TestLabelAddRemoveAndAppendBodies(t *testing.T) {
 	if got["append"] != "another line" || got["actor"] != "pm" {
 		t.Errorf("append body = %v", got)
 	}
-	if _, ok := got["idempotency_key"]; ok {
-		t.Errorf("an append with no key sent one: %v", got)
-	}
 }
 
 // D9: a removal answers with the relations that remain and a removed flag. The
@@ -570,7 +689,7 @@ func TestCommentThreadAndEdit(t *testing.T) {
 		}
 		writeJSON(t, w, 200, map[string]any{"id": 12, "issue_key": "TSK-1", "body": "text"})
 	})
-	comment, err := c.AddComment("TSK-1", CommentCreate{Body: "a reply", ParentID: 7, Actor: "pm", IdempotencyKey: "k1"})
+	comment, _, err := c.AddComment("TSK-1", CommentCreate{Body: "a reply", ParentID: 7, Actor: "pm", IdempotencyKey: "k1"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -589,9 +708,6 @@ func TestCommentThreadAndEdit(t *testing.T) {
 	}
 	if got["body"] != "edited" || got["actor"] != "pm" {
 		t.Errorf("edit body = %v", got)
-	}
-	if _, ok := got["idempotency_key"]; ok {
-		t.Errorf("an edit with no key sent one: %v", got)
 	}
 	if _, err := c.UpdateComment(12, CommentEdit{Body: "edited", IdempotencyKey: "edit-1"}); err != nil {
 		t.Fatal(err)
