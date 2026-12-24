@@ -91,8 +91,8 @@ func ValidateSetting(key, value string) error {
 			return nil
 		}
 		// The auto-apply create rejects a name it cannot resolve, so the value
-		// has to be a name a label can carry; validTitle is that same rule.
-		if _, err := validTitle("agent_label", value); err != nil {
+		// has to be a name a label can carry.
+		if err := validName("agent_label", strings.TrimSpace(value)); err != nil {
 			return err
 		}
 	case "workspace_name":

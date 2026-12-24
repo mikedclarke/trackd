@@ -309,7 +309,9 @@ func NewestBackupAge(dir string) (time.Duration, bool) {
 // Restore copies a verified snapshot to dbPath. It refuses to overwrite an
 // existing database, and it refuses when the write-ahead log or shared-memory
 // sidecars are present: those belong to a database that is still open, and a
-// restore under a running server would be silently undone. The copy goes to
+// restore under a running server would be silently undone. A source with a
+// write-ahead log of its own is refused too: only the main file is copied, so
+// the writes still in the log would be left behind. The copy goes to
 // <dbPath>.restoring and is published only once synced and verified, so a run
 // killed mid-copy leaves nothing at dbPath; a leftover temp file is refused.
 // The caller holds the database's lock, which is what keeps a running server
@@ -317,6 +319,9 @@ func NewestBackupAge(dir string) (time.Duration, bool) {
 func Restore(snapshot, dbPath string) (err error) {
 	if err := verifyIntegrity(snapshot); err != nil {
 		return fmt.Errorf("refusing to restore: %w", err)
+	}
+	if info, err := os.Stat(snapshot + "-wal"); err == nil && info.Size() > 0 {
+		return fmt.Errorf("refusing to restore: %s-wal holds writes that are not in %s yet; make a snapshot of it first with: trackd backup --db %s --to <dir>", snapshot, snapshot, snapshot)
 	}
 	if _, err := os.Stat(dbPath); err == nil {
 		return fmt.Errorf("refusing to overwrite existing database %s (%w); stop the server first, then move the database aside", dbPath, os.ErrExist)

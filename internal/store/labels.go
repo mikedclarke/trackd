@@ -50,6 +50,9 @@ func (s *Store) EnsureLabel(name, color, actor string) (*Label, error) {
 	if name == "" {
 		return nil, errors.New("label name is required")
 	}
+	if err := validName("label name", name); err != nil {
+		return nil, err
+	}
 	if err := validColor(color); err != nil {
 		return nil, err
 	}

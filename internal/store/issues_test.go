@@ -670,10 +670,34 @@ func TestTextLengthLimit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	project, err := s.CreateProject(ProjectInput{Name: "Rebuild"}, "Alex")
+	if err != nil {
+		t.Fatal(err)
+	}
+	milestone, err := s.CreateMilestone(MilestoneInput{Project: project.Slug, Name: "Launch"}, "Alex")
+	if err != nil {
+		t.Fatal(err)
+	}
 	cases := []struct {
 		name  string
 		write func() error
 	}{
+		{"create project", func() error {
+			_, err := s.CreateProject(ProjectInput{Name: "Big", Description: over}, "Alex")
+			return err
+		}},
+		{"update project", func() error {
+			_, err := s.UpdateProject(project.Slug, ProjectPatch{Description: &over}, "Alex")
+			return err
+		}},
+		{"create milestone", func() error {
+			_, err := s.CreateMilestone(MilestoneInput{Project: project.Slug, Name: "Big", Description: over}, "Alex")
+			return err
+		}},
+		{"update milestone", func() error {
+			_, err := s.UpdateMilestone(milestone.ID, MilestonePatch{Description: &over}, "Alex")
+			return err
+		}},
 		{"create description", func() error {
 			_, _, err := s.CreateIssue(IssueInput{Title: "Big", Description: over}, "pm")
 			return err
@@ -730,6 +754,12 @@ func TestTextLengthLimit(t *testing.T) {
 	if _, _, err := s.CreateIssue(IssueInput{Title: "At the limit", Description: at}, "pm"); err != nil {
 		t.Errorf("a description at the limit was refused: %v", err)
 	}
+	if _, err := s.UpdateProject(project.Slug, ProjectPatch{Description: &at}, "Alex"); err != nil {
+		t.Errorf("a project description at the limit was refused: %v", err)
+	}
+	if _, err := s.UpdateMilestone(milestone.ID, MilestonePatch{Description: &at}, "Alex"); err != nil {
+		t.Errorf("a milestone description at the limit was refused: %v", err)
+	}
 }
 
 // A comment key names the comment, not the request text: a replay on the same
@@ -783,5 +813,197 @@ func TestAddCommentIdempotencyKey(t *testing.T) {
 		if len(comments) != want {
 			t.Errorf("%s has %d comments, want %d", key, len(comments), want)
 		}
+	}
+}
+
+// A label name and an assignee are names: short and on one line. No command
+// can remove a label, so a document pasted in as one would stay for good.
+func TestNameLimits(t *testing.T) {
+	s := openTestStore(t)
+	issue := mustCreateIssue(t, s, IssueInput{Title: "Target"}, "Alex")
+	writes := []struct {
+		name  string
+		write func(value string) error
+	}{
+		{"label", func(v string) error {
+			_, err := s.EnsureLabel(v, "", "Alex")
+			return err
+		}},
+		{"assignee on create", func(v string) error {
+			_, _, err := s.CreateIssue(IssueInput{Title: "Assigned", Assignee: v}, "Alex")
+			return err
+		}},
+		{"assignee on update", func(v string) error {
+			_, err := s.UpdateIssue(issue.Key, IssuePatch{Assignee: &v}, "Alex")
+			return err
+		}},
+	}
+	values := []struct {
+		name  string
+		value string
+		ok    bool
+	}{
+		{"at the limit", strings.Repeat("x", 100), true},
+		{"at the limit in characters, over it in bytes", strings.Repeat("é", 100), true},
+		{"over the limit", strings.Repeat("x", 101), false},
+		{"line feed", "two\nlines", false},
+		{"carriage return", "two\rlines", false},
+		{"tab", "a\tb", false},
+		{"null byte", "a\x00b", false},
+	}
+	for _, w := range writes {
+		for _, v := range values {
+			t.Run(w.name+"/"+v.name, func(t *testing.T) {
+				err := w.write(v.value)
+				if v.ok {
+					if err != nil {
+						t.Fatalf("refused: %v", err)
+					}
+					return
+				}
+				if err == nil {
+					t.Fatal("stored")
+				}
+				if errors.Is(err, ErrInvalidRef) || errors.Is(err, ErrConflict) || errors.Is(err, ErrNotFound) {
+					t.Errorf("error %v carries a sentinel; want a plain validation error", err)
+				}
+			})
+		}
+	}
+	if _, err := s.UpdateIssue(issue.Key, IssuePatch{Assignee: strptr("")}, "Alex"); err != nil {
+		t.Errorf("clearing the assignee = %v", err)
+	}
+}
+
+// Keys match without case and as bare numbers, so the text of two keys can
+// differ while the issue is the same one.
+func TestAddRelationRefusesTheSameIssue(t *testing.T) {
+	s := openTestStore(t)
+	issue := mustCreateIssue(t, s, IssueInput{Title: "Alone"}, "Alex")
+	for _, other := range []string{"TSK-1", "tsk-1", "1"} {
+		if err := s.AddRelation(issue.Key, other, "blocks", "Alex"); err == nil || !strings.Contains(err.Error(), "cannot relate to itself") {
+			t.Errorf("relating %s to %s = %v, want the refusal", issue.Key, other, err)
+		}
+	}
+	if rels, err := s.ListRelations(issue.Key); err != nil || len(rels) != 0 {
+		t.Errorf("relations = %+v, %v, want none", rels, err)
+	}
+}
+
+// Issues that tie on every sort value keep one order, by id, whichever index
+// the filter reads them through, so a touch between two pages of a walk cannot
+// move one across the page boundary.
+func TestListIssuesTiesKeepOneOrder(t *testing.T) {
+	s := openTestStore(t)
+	for range 6 {
+		mustCreateIssue(t, s, IssueInput{Title: "tied", Priority: 2}, "Alex")
+	}
+	const (
+		tied     = "'2026-08-01T09:00:00.000Z'"
+		reversed = "'2026-08-0' || (9 - id) || 'T09:00:00.000Z'" // the first issue touched last
+		up       = "TSK-1 TSK-2 TSK-3 TSK-4 TSK-5 TSK-6"
+		down     = "TSK-6 TSK-5 TSK-4 TSK-3 TSK-2 TSK-1"
+	)
+	for _, tc := range []struct{ order, updatedAt, want string }{
+		{"", tied, down},
+		{"updated", tied, down},
+		{"created", reversed, up},
+		{"priority", reversed, up},
+	} {
+		if _, err := s.db.Exec("UPDATE issues SET created_at = " + tied + ", updated_at = " + tc.updatedAt); err != nil {
+			t.Fatal(err)
+		}
+		for _, limit := range []int{2, 6} {
+			var got []string
+			for offset := 0; offset < 6; offset += limit {
+				page, err := s.ListIssues(IssueFilter{UpdatedSince: "2026-08-01", OrderBy: tc.order, Limit: limit, Offset: offset})
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, issue := range page {
+					got = append(got, issue.Key)
+				}
+			}
+			if strings.Join(got, " ") != tc.want {
+				t.Errorf("order %q in pages of %d = %v, want %s", tc.order, limit, got, tc.want)
+			}
+		}
+	}
+}
+
+// A bare number names an issue under the configured prefix, wherever a key is
+// taken.
+func TestBareNumberIsAKey(t *testing.T) {
+	s := openTestStore(t)
+	if err := s.UpdateSetting("issue_prefix", "ACME", "Alex"); err != nil {
+		t.Fatal(err)
+	}
+	one := mustCreateIssue(t, s, IssueInput{Title: "One"}, "Alex")
+	two := mustCreateIssue(t, s, IssueInput{Title: "Two", Parent: "1"}, "Alex")
+	three := mustCreateIssue(t, s, IssueInput{Title: "Three"}, "Alex")
+	if two.Parent != one.Key {
+		t.Errorf("parent on create = %q, want %s", two.Parent, one.Key)
+	}
+
+	if got, err := s.GetIssue("1"); err != nil || got.Key != "ACME-1" {
+		t.Errorf("get = %+v, %v, want ACME-1", got, err)
+	}
+	if got, err := s.UpdateIssue("3", IssuePatch{Parent: strptr("1")}, "Alex"); err != nil || got.Key != three.Key || got.Parent != one.Key {
+		t.Errorf("update = %+v, %v, want ACME-3 under ACME-1", got, err)
+	}
+	if got, err := s.AppendDescription("1", AppendInput{Text: "notes"}, "Alex"); err != nil || got.Description != "notes" {
+		t.Errorf("append = %+v, %v", got, err)
+	}
+	for range 2 { // the second is a repeat of the first
+		if got, _, err := s.AddComment("1", CommentInput{Body: "hello", IdempotencyKey: "once"}, "Alex"); err != nil || got.IssueKey != one.Key {
+			t.Errorf("comment = %+v, %v, want it on ACME-1", got, err)
+		}
+	}
+	if comments, err := s.ListComments("1"); err != nil || len(comments) != 1 {
+		t.Errorf("comments = %+v, %v, want 1", comments, err)
+	}
+	if err := s.AddRelation("1", "2", "blocks", "Alex"); err != nil {
+		t.Errorf("relate: %v", err)
+	}
+	if rels, err := s.ListRelations("2"); err != nil || len(rels) != 1 || rels[0].IssueKey != one.Key {
+		t.Errorf("relations = %+v, %v, want the one from ACME-1", rels, err)
+	}
+	if removed, err := s.RemoveRelation("1", "2", "blocks", "Alex"); err != nil || !removed {
+		t.Errorf("unrelate = %v, %v", removed, err)
+	}
+	children := IssueFilter{Parent: "1"}
+	if list, err := s.ListIssues(children); err != nil || len(list) != 2 {
+		t.Errorf("list by parent = %+v, %v, want 2", list, err)
+	}
+	if n, err := s.CountIssues(children); err != nil || n != 2 {
+		t.Errorf("count by parent = %d, %v, want 2", n, err)
+	}
+	if events, err := s.ListAllEvents(EventFilter{IssueKeys: []string{"3"}}); err != nil || len(events) != 2 {
+		t.Errorf("events = %+v, %v, want the two on ACME-3", events, err)
+	}
+
+	// An unknown number is the usual refusal and names the key looked for.
+	for _, tc := range []struct {
+		name string
+		want error
+		call func() error
+	}{
+		{"get", ErrNotFound, func() error { _, err := s.GetIssue("99"); return err }},
+		{"parent", ErrInvalidRef, func() error {
+			_, err := s.UpdateIssue("1", IssuePatch{Parent: strptr("99")}, "Alex")
+			return err
+		}},
+		{"filter", ErrInvalidRef, func() error { _, err := s.ListIssues(IssueFilter{Parent: "99"}); return err }},
+	} {
+		if err := tc.call(); !errors.Is(err, tc.want) || !strings.Contains(err.Error(), "ACME-99") {
+			t.Errorf("%s of an unknown number = %v, want %v naming ACME-99", tc.name, err, tc.want)
+		}
+	}
+	if _, err := s.UpdateIssue("1", IssuePatch{Parent: strptr("1")}, "Alex"); err == nil || !strings.Contains(err.Error(), "cannot be its own parent") {
+		t.Errorf("own parent by number = %v, want the refusal", err)
+	}
+	// Digits with anything else are a key as typed.
+	if _, err := s.GetIssue("1a"); !errors.Is(err, ErrNotFound) || strings.Contains(err.Error(), "ACME") {
+		t.Errorf("get 1a = %v, want not found under the text as given", err)
 	}
 }

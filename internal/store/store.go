@@ -16,6 +16,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"modernc.org/sqlite"
@@ -35,6 +36,10 @@ var (
 	// ErrLockUnsupported is LockFile's answer where no advisory lock can be
 	// taken: on Windows, and on a filesystem without flock.
 	ErrLockUnsupported = errors.New("advisory locks are not supported here")
+
+	// errNoPath refuses an empty database path. SQLite reads one as a private
+	// temporary database, so every write would succeed and then be gone.
+	errNoPath = errors.New("no database path given")
 
 	// Both of these satisfy errors.Is(err, ErrConflict) as well, so a caller
 	// mapping every conflict to one status code can still tell them apart by
@@ -83,6 +88,9 @@ func Open(path string) (*Store, error) { return OpenWith(path, Options{}) }
 func OpenReadOnly(path string) (*Store, error) { return OpenWith(path, Options{ReadOnly: true}) }
 
 func OpenWith(path string, opt Options) (*Store, error) {
+	if path == "" {
+		return nil, errNoPath
+	}
 	release := func() {}
 	if opt.Exclusive {
 		var err error
@@ -242,8 +250,8 @@ func wrapIntegrity(path string, err error) error {
 }
 
 func (s *Store) checkSchemaVersion(migrations int) error {
-	var current int
-	if err := s.db.QueryRow("PRAGMA user_version").Scan(&current); err != nil {
+	current, err := s.userVersion()
+	if err != nil {
 		return err
 	}
 	if current > migrations {
@@ -282,8 +290,8 @@ func loadMigrations() ([]migration, error) {
 }
 
 func (s *Store) applyMigrations(migs []migration) error {
-	var current int
-	if err := s.db.QueryRow("PRAGMA user_version").Scan(&current); err != nil {
+	current, err := s.userVersion()
+	if err != nil {
 		return err
 	}
 	if current >= len(migs) {
@@ -291,17 +299,30 @@ func (s *Store) applyMigrations(migs []migration) error {
 	}
 	// A database that has already been migrated once holds real data; snapshot
 	// it before touching the schema.
+	snapshot := ""
 	if current > 0 {
-		if _, err := s.snapshotBeforeMigration(current); err != nil {
+		if snapshot, err = s.snapshotBeforeMigration(current); err != nil {
 			return fmt.Errorf("pre-migration snapshot: %w", err)
 		}
 	}
 	for i := current; i < len(migs); i++ {
 		if err := s.applyMigration(i+1, migs[i]); err != nil {
+			// Still at the version it started from, the database is unchanged
+			// and the snapshot is a second copy of it. A service that restarts
+			// on failure would otherwise add one at every start.
+			if v, verr := s.userVersion(); snapshot != "" && verr == nil && v == current {
+				_ = os.Remove(snapshot)
+			}
 			return err
 		}
 	}
 	return nil
+}
+
+func (s *Store) userVersion() (int, error) {
+	var v int
+	err := s.db.QueryRow("PRAGMA user_version").Scan(&v)
+	return v, err
 }
 
 // applyMigration runs one migration on a single pinned connection. Migrations
@@ -458,8 +479,24 @@ func validTitle(field, s string) (string, error) {
 	return trimmed, nil
 }
 
-// MaxTextLength caps a comment body and an issue description, in bytes. The
-// imports are exempt: they load whatever the source holds.
+// maxNameLength caps a label name and an assignee, in characters.
+const maxNameLength = 100
+
+// validName checks a label name or an assignee: short, and on one line. The
+// imports are exempt, as they are from MaxTextLength.
+func validName(field, s string) error {
+	if n := utf8.RuneCountInString(s); n > maxNameLength {
+		return fmt.Errorf("%s is %d characters, over the %d character limit", field, n, maxNameLength)
+	}
+	if strings.ContainsFunc(s, unicode.IsControl) {
+		return fmt.Errorf("%s cannot hold a line break, a tab or another control character", field)
+	}
+	return nil
+}
+
+// MaxTextLength caps a comment body and the description of an issue, a project
+// or a milestone, in bytes. The imports are exempt: they load whatever the
+// source holds.
 const MaxTextLength = 256 << 10
 
 // validText refuses a body or description over MaxTextLength.

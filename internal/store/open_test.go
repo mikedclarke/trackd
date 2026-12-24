@@ -497,3 +497,131 @@ func TestCheckpointTruncatesWAL(t *testing.T) {
 		t.Errorf("read-only Checkpoint = %v, want a no-op", err)
 	}
 }
+
+// SQLite reads an empty name as a private temporary database, so without the
+// refusal every write would succeed and be gone at the next open.
+func TestEmptyPathIsRefused(t *testing.T) {
+	t.Chdir(t.TempDir())
+	const want = "no database path given"
+	for _, opt := range []Options{{}, {ReadOnly: true}, {Exclusive: true}} {
+		s, err := OpenWith("", opt)
+		if err == nil {
+			s.Close()
+		}
+		if err == nil || err.Error() != want {
+			t.Errorf("OpenWith(\"\", %+v) = %v, want %q", opt, err, want)
+		}
+	}
+	release, err := LockExclusive("")
+	if err == nil {
+		release()
+	}
+	if err == nil || err.Error() != want {
+		t.Errorf("LockExclusive(\"\") = %v, want %q", err, want)
+	}
+	entries, err := os.ReadDir(".")
+	if err != nil || len(entries) != 0 {
+		t.Errorf("files left behind = %v, %v, want none", entries, err)
+	}
+}
+
+// A service that restarts on failure retries a failing migration over and
+// over. Nothing has changed when the first pending one fails, so the copy
+// taken for it is removed rather than left to pile up.
+func TestFailedMigrationLeavesNoSnapshot(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "stuck.db")
+	snapshots := filepath.Join(dir, "snapshots")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustCreateIssue(t, s, IssueInput{Title: "still here"}, "Alex")
+	// One migration behind, with a row foreign_key_check refuses.
+	for _, stmt := range []string{
+		"PRAGMA foreign_keys=OFF",
+		"INSERT INTO issue_labels (issue_id, label_id) VALUES (1, 999)",
+		fmt.Sprintf("PRAGMA user_version=%d", SchemaVersion()-1),
+	} {
+		if _, err := s.db.Exec(stmt); err != nil {
+			t.Fatalf("%s: %v", stmt, err)
+		}
+	}
+	s.Close()
+
+	for i := range 3 {
+		s, err := OpenWith(path, Options{SnapshotDir: snapshots})
+		if err == nil {
+			s.Close()
+			t.Fatalf("open %d migrated a database it should have refused", i+1)
+		}
+		if !strings.Contains(err.Error(), "migration ") {
+			t.Fatalf("open %d = %v, want the migration's own failure", i+1, err)
+		}
+	}
+	entries, err := os.ReadDir(snapshots)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Errorf("three failed opens left %v, want no snapshot", entries)
+	}
+}
+
+// Once a migration has applied, the snapshot is the only copy of the database
+// as it was, so a later one failing leaves it in place.
+func TestFailedMigrationKeepsSnapshotOnceOneApplied(t *testing.T) {
+	s := openTestStore(t)
+	migs, err := loadMigrations()
+	if err != nil {
+		t.Fatal(err)
+	}
+	migs = append(migs,
+		migration{name: "9998_applies.sql", sql: "CREATE TABLE migration_probe (id INTEGER PRIMARY KEY)"},
+		migration{name: "9999_fails.sql", sql: "CREATE TABLE migration_probe (id INTEGER PRIMARY KEY)"},
+	)
+	if err := s.applyMigrations(migs); err == nil || !strings.Contains(err.Error(), "9999_fails.sql") {
+		t.Fatalf("applyMigrations = %v, want the second migration to fail", err)
+	}
+	kept, err := filepath.Glob(s.Path() + ".pre-migrate-*.db")
+	if err != nil || len(kept) != 1 {
+		t.Errorf("snapshots = %v, %v, want the one taken before the first migration", kept, err)
+	}
+}
+
+// Every read, comment and update starts with one of these lookups, so none of
+// them may walk a whole table.
+func TestKeyLookupsUseAnIndex(t *testing.T) {
+	s := openTestStore(t)
+	for _, tc := range []struct {
+		name  string
+		query string
+		args  []any
+	}{
+		{"issue by key", issueByKey, []any{"tsk-1"}},
+		{"issue id by key", issueIDOfKey, []any{"tsk-1"}},
+		{"relations of an issue", relationsByIssue, []any{1, 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rows, err := s.db.Query("EXPLAIN QUERY PLAN "+tc.query, tc.args...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer rows.Close()
+			for rows.Next() {
+				var id, parent, unused int
+				var detail string
+				if err := rows.Scan(&id, &parent, &unused, &detail); err != nil {
+					t.Fatal(err)
+				}
+				t.Log(detail)
+				if strings.HasPrefix(detail, "SCAN") {
+					t.Errorf("plan step %q reads a whole table", detail)
+				}
+			}
+			if err := rows.Err(); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
