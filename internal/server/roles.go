@@ -52,9 +52,9 @@ var errAdminOnly = errors.New("replacing a description needs an admin token; age
 // errReadOnly refuses any change by a read-only token.
 var errReadOnly = errors.New("a read-only token cannot make changes; this needs an agent or admin token")
 
-// errNoRole refuses a caller whose role the table does not know. Every route
-// sits behind auth, so this is a programming error, and it reads as the least
-// privilege there is.
+// errNoRole refuses a caller whose role the table does not know, and an action
+// it does not list. Every route sits behind auth and names its action, so
+// either is a programming error, and it reads as the least privilege there is.
 var errNoRole = errors.New("this token's role allows nothing")
 
 // roleRules is the table: for each action, the roles that may perform it and
@@ -69,9 +69,13 @@ var roleRules = map[action]struct {
 }
 
 // permit reports whether a role may perform an action: nil, or the refusal,
-// which classify answers with 403 forbidden.
+// which classify answers with 403 forbidden. An action with no row in the
+// table is refused to every role, so forgetting one closes a route.
 func permit(role string, a action) error {
-	rule := roleRules[a]
+	rule, ok := roleRules[a]
+	if !ok {
+		return errNoRole
+	}
 	if slices.Contains(rule.roles, role) {
 		return nil
 	}

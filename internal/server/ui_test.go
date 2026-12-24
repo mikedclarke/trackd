@@ -584,3 +584,55 @@ func TestUIPostTrustsBaseURLOrigin(t *testing.T) {
 		}
 	}
 }
+
+// A sign-in check that could not be made shows an error page. Sending the
+// person to the sign-in form would blame their token, which is fine.
+func TestUISignInFaultIsAnErrorPage(t *testing.T) {
+	for _, tc := range []struct {
+		name, table string
+		request     func(t *testing.T, client *http.Client, base, token string) *http.Response
+	}{
+		{"session cookie", "ui_sessions", func(t *testing.T, client *http.Client, base, _ string) *http.Response {
+			resp, err := client.Get(base + "/")
+			if err != nil {
+				t.Fatal(err)
+			}
+			return resp
+		}},
+		{"bearer token", "tokens", func(t *testing.T, client *http.Client, base, token string) *http.Response {
+			req, err := http.NewRequest("GET", base+"/", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Authorization", "Bearer "+token)
+			resp, err := (&http.Client{CheckRedirect: client.CheckRedirect}).Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return resp
+		}},
+		{"sign-in form", "tokens", func(t *testing.T, client *http.Client, base, token string) *http.Response {
+			resp, err := client.PostForm(base+"/ui/login", url.Values{"token": {token}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return resp
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ts, client, token, st := newUIEnv(t)
+			signIn(t, ts.URL, client, token)
+			client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+			breakTable(t, st, tc.table)
+			resp := tc.request(t, client, ts.URL, token)
+			defer resp.Body.Close()
+			body, err := io.ReadAll(resp.Body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if resp.StatusCode != http.StatusInternalServerError || strings.TrimSpace(string(body)) != "internal error" {
+				t.Errorf("answer = %d to %q, body %q; want a 500 error page", resp.StatusCode, resp.Header.Get("Location"), body)
+			}
+		})
+	}
+}

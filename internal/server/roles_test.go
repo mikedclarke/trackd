@@ -20,6 +20,7 @@ import (
 var allRoles = []string{roleReadOnly, roleAgent, roleAdmin}
 
 func TestPermitTable(t *testing.T) {
+	const unlisted = action(99)
 	for _, tc := range []struct {
 		role string
 		a    action
@@ -38,6 +39,11 @@ func TestPermitTable(t *testing.T) {
 		{"", actRead, errNoRole},
 		{"", actWrite, errNoRole},
 		{"owner", actReplaceDescription, errNoRole},
+		// An action nobody gave a row to is closed, not open.
+		{roleReadOnly, unlisted, errNoRole},
+		{roleAgent, unlisted, errNoRole},
+		{roleAdmin, unlisted, errNoRole},
+		{"", unlisted, errNoRole},
 	} {
 		if got := permit(tc.role, tc.a); got != tc.want {
 			t.Errorf("permit(%q, %d) = %v, want %v", tc.role, tc.a, got, tc.want)

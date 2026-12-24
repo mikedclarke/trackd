@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log"
 	"net/http"
@@ -19,6 +20,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"modernc.org/sqlite"
 
@@ -200,8 +203,12 @@ func (s *Server) auth(next http.Handler) http.Handler {
 			return
 		}
 		token, err := s.store.VerifyToken(plaintext)
-		if err != nil {
+		if errors.Is(err, store.ErrInvalidToken) {
 			writeAuthError(w, "invalid token")
+			return
+		}
+		if err != nil {
+			writeStoreError(w, r, err)
 			return
 		}
 		if info, ok := r.Context().Value(requestKey).(*requestInfo); ok {
@@ -268,6 +275,22 @@ func (s *Server) actor(r *http.Request, explicit string) (string, error) {
 	return s.resolveActor(tokenName(r), tokenRole(r), explicit)
 }
 
+// maxActorLength caps a name given as actor, in characters, as the store caps
+// a label or an assignee.
+const maxActorLength = 100
+
+// validActor refuses a name that is too long to be one or that would break the
+// line it is printed on.
+func validActor(name string) error {
+	if n := utf8.RuneCountInString(name); n > maxActorLength {
+		return fmt.Errorf("actor is %d characters, over the %d character limit", n, maxActorLength)
+	}
+	if strings.ContainsFunc(name, unicode.IsControl) {
+		return errors.New("actor cannot contain a control character, such as a tab or a line break")
+	}
+	return nil
+}
+
 // resolveActor resolves attribution for a write, REST or MCP: an explicit
 // actor in the request wins, otherwise the token's own name is used. With the
 // actor_from_token setting on, only an admin token may name someone else. Any
@@ -278,6 +301,9 @@ func (s *Server) actor(r *http.Request, explicit string) (string, error) {
 func (s *Server) resolveActor(name, role, explicit string) (string, error) {
 	if explicit == "" || explicit == name {
 		return name, nil
+	}
+	if err := validActor(explicit); err != nil {
+		return "", err
 	}
 	if role == roleAdmin {
 		return explicit, nil
@@ -329,8 +355,9 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 	if !integrity.OK {
 		degraded = true
 	}
-	body.Backup.Error = backup.Error
 	if backup.Error != "" {
+		// The error itself can name a folder; RunBackups has logged it.
+		body.Backup.Error = "last backup failed; see the server log"
 		degraded = true
 	}
 	if !backup.At.IsZero() {
@@ -670,6 +697,11 @@ func isInternal(err error) bool {
 		errors.As(err, new(*json.UnsupportedValueError)) {
 		return true
 	}
+	// database/sql keeps this one unexported. A request still running when the
+	// store closes meets it.
+	if strings.HasSuffix(err.Error(), "sql: database is closed") {
+		return true
+	}
 	if errors.Is(err, store.ErrIntegrity) || errors.Is(err, store.ErrSchemaNewer) || errors.Is(err, store.ErrLocked) {
 		return true
 	}
@@ -699,13 +731,17 @@ func storeErrorBody(r *http.Request, err error) (int, errorBody) {
 }
 
 // decodeBody strictly decodes a JSON request body, rejecting unknown fields so
-// agent typos fail loudly instead of being silently ignored. The size cap is
+// agent typos fail loudly instead of being silently ignored, and anything after
+// the first document, which would otherwise be dropped. The size cap is
 // Handler's, so an oversized body fails here as "request body too large".
 func decodeBody(r *http.Request, v any) error {
 	dec := json.NewDecoder(r.Body)
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(v); err != nil {
 		return fmt.Errorf("invalid request body: %w", err)
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return errors.New("invalid request body: unexpected data after the JSON document")
 	}
 	return nil
 }

@@ -246,6 +246,7 @@ func (s *Server) handleGetIssue(w http.ResponseWriter, r *http.Request) {
 type issuePatchReq struct {
 	Title              *string   `json:"title"`
 	Description        *string   `json:"description"`
+	AppendDescription  string    `json:"append_description"`
 	ReplaceDescription bool      `json:"replace_description"`
 	Status             *string   `json:"status"`
 	Priority           *int      `json:"priority"`
@@ -267,7 +268,7 @@ func (p issuePatchReq) empty() bool {
 	return p.Title == nil && p.Description == nil && p.Status == nil && p.Priority == nil &&
 		p.Project == nil && p.Parent == nil && p.Assignee == nil && p.Milestone == nil &&
 		p.DueDate == nil && p.Labels == nil && p.Archived == nil &&
-		len(p.AddLabels) == 0 && len(p.RemoveLabels) == 0
+		len(p.AddLabels) == 0 && len(p.RemoveLabels) == 0 && p.AppendDescription == ""
 }
 
 func (s *Server) handlePatchIssue(w http.ResponseWriter, r *http.Request) {
@@ -319,6 +320,7 @@ func (s *Server) patchIssue(r *http.Request, key string, req issuePatchReq) (*st
 		RemoveLabels:       req.RemoveLabels,
 		ExpectedVersion:    req.ExpectedVersion,
 		Archived:           req.Archived,
+		Append:             req.AppendDescription,
 		IdempotencyKey:     req.IdempotencyKey,
 	}, act)
 }

@@ -119,7 +119,12 @@ func (s *Server) setSessionCookie(w http.ResponseWriter, r *http.Request, id str
 func (s *Server) uiAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if cookie, err := r.Cookie(uiCookie); err == nil {
-			if session, err := s.store.UISession(cookie.Value); err == nil {
+			session, err := s.store.UISession(cookie.Value)
+			if err != nil && !errors.Is(err, store.ErrNotFound) {
+				uiFault(w, r, err)
+				return
+			}
+			if err == nil {
 				// A visit a day or more into the session slides the expiry
 				// out again; a renewal that fails only shortens the session,
 				// so it is logged rather than failing the page.
@@ -137,13 +142,25 @@ func (s *Server) uiAuth(next http.HandlerFunc) http.HandlerFunc {
 		// A bearer token still works directly, which is how a script or a
 		// health probe reads a page without holding a session.
 		if header, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer "); ok {
-			if token, err := s.store.VerifyToken(header); err == nil {
+			token, err := s.store.VerifyToken(header)
+			if err != nil && !errors.Is(err, store.ErrInvalidToken) {
+				uiFault(w, r, err)
+				return
+			}
+			if err == nil {
 				s.serveAs(next, w, r, token.Name, token.Role)
 				return
 			}
 		}
 		http.Redirect(w, r, "/ui/login", http.StatusSeeOther)
 	}
+}
+
+// uiFault answers a sign-in check that could not be made. Sending the browser
+// to the sign-in form would blame a token or a session that may be fine.
+func uiFault(w http.ResponseWriter, r *http.Request, err error) {
+	status, body := storeErrorBody(r, err)
+	http.Error(w, body.Error, status)
 }
 
 // serveAs runs a UI handler with the signed-in token's name and role on the
@@ -171,6 +188,10 @@ func (s *Server) uiLoginForm(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) uiLoginSubmit(w http.ResponseWriter, r *http.Request) {
 	token, err := s.store.VerifyToken(r.PostFormValue("token"))
+	if err != nil && !errors.Is(err, store.ErrInvalidToken) {
+		uiFault(w, r, err)
+		return
+	}
 	if err != nil {
 		time.Sleep(500 * time.Millisecond) // blunt the token form as a guessing surface
 		w.WriteHeader(http.StatusUnauthorized)

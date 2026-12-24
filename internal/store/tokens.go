@@ -59,6 +59,12 @@ func (s *Store) CreateToken(name, role string) (string, error) {
 	return plaintext, nil
 }
 
+// ErrInvalidToken is a token that is unknown or revoked, as opposed to a
+// lookup that could not be made.
+var ErrInvalidToken = errors.New("invalid token")
+
+// VerifyToken resolves a plaintext token. ErrInvalidToken is the only error
+// that says anything about the token; any other is a database fault.
 func (s *Store) VerifyToken(plaintext string) (*Token, error) {
 	hash := hashToken(plaintext)
 	var t Token
@@ -69,13 +75,13 @@ func (s *Store) VerifyToken(plaintext string) (*Token, error) {
 		hash,
 	).Scan(&t.ID, &t.Name, &storedHash, &t.Role, &t.CreatedAt, &t.LastUsedAt, &t.RevokedAt)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil, errors.New("invalid token")
+		return nil, ErrInvalidToken
 	}
 	if err != nil {
-		return nil, err
+		return nil, wrapBusy(err)
 	}
 	if subtle.ConstantTimeCompare([]byte(hash), []byte(storedHash)) != 1 {
-		return nil, errors.New("invalid token")
+		return nil, ErrInvalidToken
 	}
 	// last_used_at is a coarse signal; refreshing at most once a minute avoids
 	// a synchronous write on every authenticated request. A failed refresh
